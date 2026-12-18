@@ -33,7 +33,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
-cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, status) — not part of estd
+cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, status) — not part of estd
 internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -44,7 +44,7 @@ internal/devices/       Registry interface + FileRegistry (vendor device metadat
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
-internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage
+internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage, EST client side
 ```
 
 ## Conventions and constraints (don't relitigate these without asking)
@@ -142,6 +142,13 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   the file-backed simulation. Factory signing is strict: proof of possession, CSR subject
   `serialNumber` exactly equal to the line's serial, and each serial issued only once
   (`<pki>/issued/<serial>.crt`); only the serial and public key are taken from the CSR.
+- **`egm` is an EST client with its own wire-format code.** It decodes certs-only PKCS#7
+  itself (`internal/egm/pkcs7.go`) rather than importing `internal/pkcs7`, and never uses an
+  HTTP proxy from the environment. Commissioning (`egm cacerts`) is RFC 7030 §4.1.1
+  bootstrap: a provisional, unauthenticated TLS fetch of `/cacerts`; the anchor is stored
+  only after the fingerprint is confirmed **and** the server's TLS certificate verifies
+  against it for the host used. No enrollment over a provisional connection; exactly one
+  self-signed CA in `/cacerts` (no rollover yet); an installed anchor is never replaced.
 - **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
   own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
   `internal/devices`; the file format is the contract. Only issued serials ship, a serial

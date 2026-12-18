@@ -26,7 +26,7 @@ func TestFactoryFloor(t *testing.T) {
 	step := func(name string, args []string, wantCode int, wantOut string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		if code := run(args, &stdout, &stderr); code != wantCode {
+		if code := run(args, strings.NewReader(""), &stdout, &stderr); code != wantCode {
 			t.Errorf("%s: exit code = %d, want %d (stderr: %s)", name, code, wantCode, stderr.String())
 		}
 		if wantOut != "" && !strings.Contains(stdout.String(), wantOut) {
