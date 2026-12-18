@@ -9,22 +9,33 @@
 //	vendorca sign       -dir <pki> -csr req.pem -serial AG-000123 -out chain.pem
 //	egm factory-install -dir <machine> -chain chain.pem [-root <vendor-root.crt>]
 //	egm status          -dir <machine>
+//
+// Casino-floor commissioning (RFC 7030 §4.1.1 bootstrap distribution):
+//
+//	egm cacerts -dir <machine> -server https://est.casino.example:8443 [-fingerprint <sha256>]
+//
+// Without -fingerprint, the fingerprint is shown and the technician is
+// asked to compare it with the operator's published value.
 package main
 
 import (
+	"bufio"
+	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ffbarrie/est/internal/egm"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 const usage = `egm simulates a slot machine as a PKI client.
@@ -32,12 +43,13 @@ const usage = `egm simulates a slot machine as a PKI client.
 Commands:
   factory-csr      generate the factory key in the secure element and a CSR for the factory CA
   factory-install  install the factory certificate chain issued by the factory CA
+  cacerts          on the casino floor: fetch /cacerts, confirm the operator CA fingerprint, store it
   status           show the machine's identities
 
 Run "egm <command> -h" for a command's flags.
 `
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -47,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runFactoryCSR(args[1:], stdout, stderr)
 	case "factory-install":
 		return runFactoryInstall(args[1:], stdout, stderr)
+	case "cacerts":
+		return runCACerts(args[1:], stdin, stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
@@ -159,6 +173,17 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "    issued by:       %s\n", c.Issuer)
 		fmt.Fprintf(stdout, "    valid until:     %s\n", c.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
 	}
+	anchor, err := m.OperatorTrustAnchor()
+	switch {
+	case err != nil:
+		fmt.Fprintln(stderr, "egm status:", err)
+		return 1
+	case anchor == nil:
+		fmt.Fprintln(stdout, "  operator trust:    not commissioned (run egm cacerts)")
+	default:
+		fmt.Fprintf(stdout, "  operator trust:    %s\n", anchor.Subject)
+		fmt.Fprintf(stdout, "    SHA-256:         %s\n", egm.Fingerprint(anchor))
+	}
 	fmt.Fprintln(stdout, "  operator identity: none (EST enrollment not implemented yet)")
 	return 0
 }
@@ -173,4 +198,54 @@ func readCert(path string) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("no PEM certificate in %s", path)
 	}
 	return x509.ParseCertificate(b.Bytes)
+}
+
+func runCACerts(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cacerts", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "machine directory (required)")
+	server := fs.String("server", "", "EST server base URL, e.g. https://est.casino.example:8443 (required)")
+	fingerprint := fs.String("fingerprint", "", "operator CA SHA-256 fingerprint as published by the operator; if omitted, the technician is asked to confirm interactively")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" || *server == "" {
+		fmt.Fprintln(stderr, "egm cacerts: -dir and -server are required")
+		fs.Usage()
+		return 2
+	}
+	m := egm.Open(*dir)
+	if a, err := m.OperatorTrustAnchor(); err == nil && a != nil {
+		fmt.Fprintf(stderr, "egm cacerts: already commissioned (operator trust anchor %s); a RAM clear is needed to re-commission\n", a.Subject)
+		return 1
+	}
+
+	cc, err := egm.FetchCACertsProvisional(context.Background(), *server)
+	if err != nil {
+		fmt.Fprintln(stderr, "egm cacerts:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "EST server %s offers this operator CA (not yet trusted):\n", *server)
+	fmt.Fprintf(stdout, "  subject: %s\n", cc.Anchor.Subject)
+	fmt.Fprintf(stdout, "  SHA-256: %s\n", cc.Fingerprint())
+
+	confirmed := *fingerprint
+	if confirmed == "" {
+		fmt.Fprint(stdout, "Compare with the fingerprint published by the operator.\nDoes it match exactly? Type yes to trust it: ")
+		answer, _ := bufio.NewReader(stdin).ReadString('\n')
+		if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
+			fmt.Fprintln(stderr, "egm cacerts: not confirmed; nothing stored")
+			return 1
+		}
+		confirmed = cc.Fingerprint()
+	}
+	if err := m.InstallOperatorTrust(cc, confirmed); err != nil {
+		fmt.Fprintln(stderr, "egm cacerts:", err)
+		if errors.Is(err, egm.ErrFingerprintMismatch) {
+			fmt.Fprintln(stderr, "egm cacerts: do NOT proceed: this may not be the operator's EST server")
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "Commissioned: operator trust anchor stored in %s\n", filepath.Join(*dir, egm.OperatorDir, egm.OperatorTrustAnchorFile))
+	return 0
 }

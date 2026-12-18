@@ -287,6 +287,33 @@ serials to expect by writing that operator's device metadata file — exactly th
 - `ship` adds or updates records and keeps existing ones; `unship` removes records. The file is written atomically
   (sorted by serial), so a running estd hot-reloads a complete file.
 
+### Commissioning on the casino floor: `egm cacerts`
+
+A machine arriving at a casino trusts its vendor, but not yet the operator. Before it can enroll it needs the operator's
+CA as its trust anchor — RFC 7030's *bootstrap distribution of CA certificates* (§4.1.1):
+
+```bash
+./egm cacerts -dir ./machines/AG-000123 -server https://est.casino.example:8443
+# shows the offered CA's subject and SHA-256 fingerprint, then asks:
+#   Does it match exactly? Type yes to trust it:
+./egm cacerts -dir ./machines/AG-000123 -server https://est.casino.example:8443 \
+  -fingerprint "sha256 Fingerprint=CA:52:F5:..."      # non-interactive: the operator's published value
+```
+
+- The machine connects **provisionally**: it can't authenticate the EST server yet, so it fetches `/cacerts` over TLS
+  without server verification. Nothing from that connection is trusted until a person confirms it, and no enrollment
+  happens over it.
+- The **technician compares the fingerprint** with the one the operator published (e.g. `openssl x509 -noout
+  -fingerprint -sha256 -in operator-ca.crt`). `-fingerprint` accepts that output as-is, or hex in any case, with or
+  without colons or spaces. A mismatch stores nothing and warns that this may not be the operator's EST server.
+- The confirmed anchor must also **authenticate the EST server itself**: the server's TLS certificate (captured on the
+  provisional connection) has to verify against it for the host name or IP used. A relay that serves the real
+  `/cacerts` but terminates TLS with its own certificate is refused even though the fingerprint matches.
+- On success the anchor is stored in `operator/trust-anchor.pem`, plus the full response in `operator/cacerts.pem`.
+  Re-commissioning is refused; on a real machine that takes a RAM clear.
+- `/cacerts` must contain exactly one self-signed CA. Root key rollover (RFC 7030 §4.1.3) isn't supported yet.
+- `egm status` shows the operator trust anchor and its fingerprint.
+
 ### RAM clears and re-bootstrap
 
 A RAM clear returns a slot machine to its factory state: its operational certificate, key and the operator's trust
