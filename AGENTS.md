@@ -32,7 +32,8 @@ history / PR description for the exact recipe if you need to redo this by hand.
 
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
-cmd/vendorca/           simulated vendor factory PKI CLI (init, issue) — not part of estd
+cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue) — not part of estd
+cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, status) — not part of estd
 internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -42,7 +43,8 @@ internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/config/        JSON config loading + validation
-internal/vendorpki/     two-tier factory CA + 802.1AR-style factory certs, used by vendorca
+internal/vendorpki/     two-tier factory CA; strict CSR signing into 802.1AR-style factory certs
+internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage
 ```
 
 ## Conventions and constraints (don't relitigate these without asking)
@@ -132,6 +134,14 @@ internal/vendorpki/     two-tier factory CA + 802.1AR-style factory certs, used 
   metadata files), never their code. One in-process `crypto/x509` implementation is
   enough — the vendor side deliberately does *not* get pluggable backends. Factory
   identities and PKIs are never overwritten.
+- **`internal/egm` (the slot machine) is a third, independent party.** It must not import
+  `internal/vendorpki` or estd's packages; it only exchanges files with them (its tests use
+  an inline CA for that reason). Only the `vendorca issue` CLI shortcut composes `egm` and
+  `vendorpki`, to simulate the whole line. The factory key lives behind
+  `egm.SecureElement` (sign + public key only, never the private key) so a TPM can replace
+  the file-backed simulation. Factory signing is strict: proof of possession, CSR subject
+  `serialNumber` exactly equal to the line's serial, and each serial issued only once
+  (`<pki>/issued/<serial>.crt`); only the serial and public key are taken from the CSR.
 - **Avoid third-party dependencies where the stdlib covers it.** The one exception is
   `golang.org/x/crypto/cryptobyte` (used in `internal/pkcs7` and `internal/csrattrs`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length

@@ -23,6 +23,10 @@
 //	<dir>/issuing.crt  issuing CA certificate
 //	<dir>/issuing.key  issuing CA private key (0600)
 //	<dir>/vendor.json  vendor name, used as the subject O of issued certs
+//
+// and, as factory certificates are issued by Sign:
+//
+//	<dir>/issued/<serial>.crt  one per serial; a serial is never issued twice
 package vendorpki
 
 import (
@@ -30,6 +34,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -51,11 +56,7 @@ const (
 	issuingCertFile = "issuing.crt"
 	issuingKeyFile  = "issuing.key"
 	vendorFile      = "vendor.json"
-
-	// Device output files, under <out>/<serial>/.
-	DeviceKeyFile   = "device.key"
-	DeviceCertFile  = "device.crt"
-	DeviceChainFile = "chain.pem" // device cert + issuing CA: what the device presents in TLS
+	issuedDirName   = "issued"
 )
 
 // Validity periods for the CA tiers. Factory certificates themselves get
@@ -71,10 +72,10 @@ const (
 // machine's factory identity must outlive any cabinet's service life.
 var FactoryCertNotAfter = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 
-// ErrExists is returned when Init or Issue would overwrite an existing
-// PKI or device identity. Neither is ever overwritten: a factory identity
-// is permanent, and replacing a vendor root would orphan every device
-// already shipped.
+// ErrExists is returned when Init would overwrite an existing PKI, or Sign
+// would issue a second factory certificate for a serial. Neither happens:
+// a factory identity is permanent, and replacing a vendor root would
+// orphan every device already shipped.
 var ErrExists = errors.New("vendorpki: already exists")
 
 var serialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -155,12 +156,13 @@ func Init(dir, vendorName string) error {
 	return nil
 }
 
-// IssueOptions controls a factory certificate.
-type IssueOptions struct {
-	// Serial is the device serial number, placed in the subject
-	// serialNumber attribute (OID 2.5.4.5) as IEEE 802.1AR specifies.
-	// Letters, digits, '.', '_' and '-' only, at most 64 characters (it
-	// also names the device's output directory).
+// SignOptions controls a factory certificate.
+type SignOptions struct {
+	// Serial is the serial number the production line says it is
+	// programming (in a real factory: read from the serial plate or the
+	// line controller), never taken from the device's request. The CSR's
+	// subject serialNumber must equal it exactly. Letters, digits, '.',
+	// '_' and '-' only, at most 64 characters.
 	Serial string
 
 	// CommonName is the subject CN, typically the product line. Defaults
@@ -168,25 +170,55 @@ type IssueOptions struct {
 	CommonName string
 }
 
-// Device is the result of Issue: where the device's identity was written.
-type Device struct {
-	Dir       string // <out>/<serial>
-	KeyPath   string
-	CertPath  string
-	ChainPath string
-	Cert      *x509.Certificate
-}
+// Errors returned by Sign for a device's certificate request.
+var (
+	// ErrBadCSRSignature: the CSR's self-signature doesn't verify, so the
+	// device has not proven possession of the private key.
+	ErrBadCSRSignature = errors.New("vendorpki: CSR signature does not verify (no proof of key possession)")
 
-// Issue generates a device key pair and signs a factory certificate for it
-// with the issuing CA in pkiDir, writing the device's identity to
-// <outDir>/<serial>/. It refuses (ErrExists) if that device already has an
-// identity.
+	// ErrSerialMismatch: the CSR's subject serialNumber is not the serial
+	// the production line is programming.
+	ErrSerialMismatch = errors.New("vendorpki: CSR serialNumber does not match the serial being programmed")
+
+	// ErrUnsupportedKey: the device key is of a type or size the factory
+	// profile doesn't allow.
+	ErrUnsupportedKey = errors.New("vendorpki: unsupported device key")
+)
+
+// Sign issues a factory certificate for a device's PKCS#10 request (DER),
+// with the issuing CA in pkiDir, and returns the device's TLS chain:
+// [factory certificate, issuing CA certificate].
 //
-// In this first version the key is generated here, standing in for the
-// device generating it in its secure element on the production line.
-func Issue(pkiDir, outDir string, opts IssueOptions) (*Device, error) {
+// The checks are strict:
+//
+//   - the CSR must be signed by its own key (proof of possession);
+//   - its subject serialNumber must equal opts.Serial, the serial the line
+//     is programming;
+//   - the key must be ECDSA P-256/P-384 or RSA of at least 2048 bits;
+//   - a serial is issued only once: every issued certificate is recorded
+//     in <pkiDir>/issued/<serial>.crt, and a second request for the same
+//     serial is refused (ErrExists). Two keys certified under one serial
+//     would make a cloned machine indistinguishable from the real one.
+//
+// Nothing else in the CSR is used. The subject (O = vendor, CN, the
+// serial), validity, key usage and extended key usage all come from the
+// factory profile, so a device can't request anything beyond it.
+func Sign(pkiDir string, csrDER []byte, opts SignOptions) ([]*x509.Certificate, error) {
 	if !serialPattern.MatchString(opts.Serial) {
 		return nil, fmt.Errorf("vendorpki: invalid serial %q: use letters, digits, '.', '_' and '-' (max 64)", opts.Serial)
+	}
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
+		return nil, fmt.Errorf("vendorpki: parse CSR: %w", err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, ErrBadCSRSignature
+	}
+	if csr.Subject.SerialNumber != opts.Serial {
+		return nil, fmt.Errorf("%w: CSR has %q, line is programming %q", ErrSerialMismatch, csr.Subject.SerialNumber, opts.Serial)
+	}
+	if err := checkDeviceKey(csr.PublicKey); err != nil {
+		return nil, err
 	}
 
 	var info vendorInfo
@@ -202,19 +234,15 @@ func Issue(pkiDir, outDir string, opts IssueOptions) (*Device, error) {
 		return nil, err
 	}
 
-	devDir := filepath.Join(outDir, opts.Serial)
-	if _, err := os.Stat(devDir); err == nil {
-		return nil, fmt.Errorf("%w: device %s in %s", ErrExists, opts.Serial, outDir)
+	issuedDir := filepath.Join(pkiDir, issuedDirName)
+	issuedPath := filepath.Join(issuedDir, opts.Serial+".crt")
+	if _, err := os.Stat(issuedPath); err == nil {
+		return nil, fmt.Errorf("%w: a factory certificate was already issued for serial %s", ErrExists, opts.Serial)
 	}
 
 	cn := opts.CommonName
 	if cn == "" {
 		cn = info.Name + " EGM"
-	}
-
-	devKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("vendorpki: generate device key: %w", err)
 	}
 	tmpl := &x509.Certificate{
 		Subject: pkix.Name{
@@ -229,37 +257,45 @@ func Issue(pkiDir, outDir string, opts IssueOptions) (*Device, error) {
 		BasicConstraintsValid: true,
 		IsCA:                  false,
 	}
-	cert, err := sign(tmpl, issuingCert, devKey.Public(), issuingKey)
+	cert, err := sign(tmpl, issuingCert, csr.PublicKey, issuingKey)
 	if err != nil {
 		return nil, fmt.Errorf("vendorpki: factory certificate: %w", err)
 	}
 
-	if err := os.MkdirAll(outDir, 0o750); err != nil {
-		return nil, fmt.Errorf("vendorpki: create %s: %w", outDir, err)
+	// Record the issuance; O_EXCL makes this the authoritative
+	// once-per-serial check even if two requests race past the Stat above.
+	if err := os.MkdirAll(issuedDir, 0o750); err != nil {
+		return nil, fmt.Errorf("vendorpki: create %s: %w", issuedDir, err)
 	}
-	if err := os.Mkdir(devDir, 0o750); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("%w: device %s in %s", ErrExists, opts.Serial, outDir)
+	if err := writeNew(issuedPath, certPEM(cert), 0o644); err != nil {
+		return nil, err
+	}
+	return []*x509.Certificate{cert, issuingCert}, nil
+}
+
+func checkDeviceKey(pub any) error {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve != elliptic.P256() && k.Curve != elliptic.P384() {
+			return fmt.Errorf("%w: ECDSA curve %s (want P-256 or P-384)", ErrUnsupportedKey, k.Curve.Params().Name)
 		}
-		return nil, fmt.Errorf("vendorpki: create %s: %w", devDir, err)
+	case *rsa.PublicKey:
+		if k.N.BitLen() < 2048 {
+			return fmt.Errorf("%w: RSA-%d (want at least 2048 bits)", ErrUnsupportedKey, k.N.BitLen())
+		}
+	default:
+		return fmt.Errorf("%w: %T", ErrUnsupportedKey, pub)
 	}
-	d := &Device{
-		Dir:       devDir,
-		KeyPath:   filepath.Join(devDir, DeviceKeyFile),
-		CertPath:  filepath.Join(devDir, DeviceCertFile),
-		ChainPath: filepath.Join(devDir, DeviceChainFile),
-		Cert:      cert,
+	return nil
+}
+
+// ChainPEM encodes a certificate chain as concatenated PEM blocks.
+func ChainPEM(chain []*x509.Certificate) []byte {
+	var out []byte
+	for _, c := range chain {
+		out = append(out, certPEM(c)...)
 	}
-	if err := writeNew(d.KeyPath, mustKeyPEM(devKey), 0o600); err != nil {
-		return nil, err
-	}
-	if err := writeNew(d.CertPath, certPEM(cert), 0o644); err != nil {
-		return nil, err
-	}
-	if err := writeNew(d.ChainPath, append(certPEM(cert), certPEM(issuingCert)...), 0o644); err != nil {
-		return nil, err
-	}
-	return d, nil
+	return out
 }
 
 // RootCertPath is the path of the root certificate in pkiDir — the file an
