@@ -11,6 +11,13 @@
   "store_dir": "/var/lib/estd",
   "cert_validity": "8760h",
 
+  "revocation": {
+    "listen_addr": ":8080",
+    "base_url": "http://est.casino.example:8080",
+    "crl_validity": "24h",
+    "ocsp_validity": "1h"
+  },
+
   "vendors": [
     {
       "id": "acme",

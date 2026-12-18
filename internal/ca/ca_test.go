@@ -313,3 +313,29 @@ func writePEM(t *testing.T, path, blockType string, der []byte) {
 		t.Fatalf("encode PEM to %s: %v", path, err)
 	}
 }
+
+func TestIssueCertificate_RevocationURLs(t *testing.T) {
+	localCA, _ := newTestLocalCA(t)
+	csr, _ := genCSR(t, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "egm"}})
+
+	cert, err := localCA.IssueCertificate(context.Background(), csr)
+	if err != nil {
+		t.Fatalf("IssueCertificate: %v", err)
+	}
+	if len(cert.CRLDistributionPoints) != 0 || len(cert.OCSPServer) != 0 {
+		t.Errorf("unconfigured CA published CDP %v / OCSP %v", cert.CRLDistributionPoints, cert.OCSPServer)
+	}
+
+	localCA.CRLDistributionPoints = []string{"http://est.casino.test:8080/crl"}
+	localCA.OCSPServers = []string{"http://est.casino.test:8080/ocsp"}
+	cert, err = localCA.IssueCertificate(context.Background(), csr)
+	if err != nil {
+		t.Fatalf("IssueCertificate: %v", err)
+	}
+	if len(cert.CRLDistributionPoints) != 1 || cert.CRLDistributionPoints[0] != "http://est.casino.test:8080/crl" {
+		t.Errorf("CRLDistributionPoints = %v", cert.CRLDistributionPoints)
+	}
+	if len(cert.OCSPServer) != 1 || cert.OCSPServer[0] != "http://est.casino.test:8080/ocsp" {
+		t.Errorf("OCSPServer = %v", cert.OCSPServer)
+	}
+}

@@ -16,9 +16,11 @@ REST API. See [CA backends](#ca-backends) below.
   certificate the server already trusts, and an operational client certificate only ever entitles its holder to a
   certificate for **its own identity** (same Subject CN, subject `serialNumber` and SAN set) on either endpoint.
 - **Revocation:** estd revokes a device's earlier certificates when the device bootstraps again (e.g. after a RAM
-  clear) and refuses revoked certificates on `/simpleenroll` and `/simplereenroll`. This is enforced by estd only — it
-  is not yet pushed to the CA backend or published as a CRL, so other relying parties don't see it. See
-  [RAM clears and re-bootstrap](#ram-clears-and-re-bootstrap).
+  clear), operators revoke certificates or whole machines with `estd revoke` (key compromise, decommissioning), and
+  estd refuses revoked certificates on `/simpleenroll` and `/simplereenroll`. With the `local` CA backend and a
+  `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a separate
+  plain-HTTP listener, so G2S hosts and other relying parties see them too. See
+  [Publishing revocations](#publishing-revocations-crl-and-ocsp).
 - **Vendor bootstrap:** optional per-manufacturer trust pools for device factory certificates (IDevIDs), gated by
   vendor-supplied device metadata. See [Vendor bootstrap](#vendor-bootstrap-factory-certificates) below.
 - **CA backend:** pluggable via `ca_backend` in config — `"local"` (`crypto/x509`-based, default), `"openssl"`
@@ -71,6 +73,7 @@ field reference below.
 | `store_dir` | yes | Directory where issued certificates and CSRs are persisted |
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
+| `revocation` | no | CRL + OCSP publishing (`local` backend only): `{listen_addr, base_url, crl_validity?, ocsp_validity?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
 
 ### CA backends
@@ -376,9 +379,72 @@ anchor are gone, and only the factory certificate remains. The machine bootstrap
   enrollment`) with the counts of prior and newly revoked certificates, and the stored metadata has
   `"Rebootstrap": true` plus `SupersededCertificates`, for matching against RAM-clear records.
 
-Revocation is currently known only to estd: no CRL is published and the CA backend isn't told, so other systems that
-trust the operator's CA (e.g. G2S hosts) will accept a superseded certificate until it expires. See
-[Future work](#future-work).
+With the `local` backend and a `revocation` config, these revocations are published as a CRL and via OCSP, so other
+systems that trust the operator's CA (e.g. G2S hosts) can reject a superseded certificate too (next section). With the
+`openssl` and `ejbca` backends they are still known only to estd.
+
+### Publishing revocations: CRL and OCSP
+
+```json
+"revocation": {
+  "listen_addr": ":8080",
+  "base_url": "http://est.casino.example:8080",
+  "crl_validity": "24h",
+  "ocsp_validity": "1h"
+}
+```
+
+- A **separate plain-HTTP listener** (`listen_addr`, which must differ from `listen_addr` of the EST listener) serves:
+  - `GET /crl`: the current CRL, DER (`application/pkix-crl`), with `Cache-Control` up to its `nextUpdate`;
+  - `POST /ocsp` (`application/ocsp-request`) and `GET /ocsp/<base64 request>` (RFC 6960 Appendix A.1): OCSP.
+
+  Plain HTTP is the convention for both: the CRL and OCSP responses are signed, and checking revocation mustn't
+  itself depend on a TLS connection to the CA.
+- **Every certificate the local CA issues** carries `<base_url>/crl` (CRL Distribution Points) and `<base_url>/ocsp`
+  (Authority Information Access), so relying parties know where to look.
+- The **CRL** lists every certificate estd has revoked, with the revocation time and RFC 5280 reason
+  (`superseded` for a re-bootstrap). It's signed by the CA key and rebuilt only when the revocation set changes or half
+  of `crl_validity` (default 24h) has passed; each rebuild gets a strictly larger CRL number, also across restarts.
+- **OCSP** answers, signed by the CA itself (no delegated responder), with `ocsp_validity` (default 1h) between
+  `thisUpdate` and `nextUpdate`:
+  - `revoked`, with time and reason, for a certificate estd revoked;
+  - `good`, for a certificate estd issued and hasn't revoked;
+  - `unknown`, for a serial estd has no record of (e.g. a certificate the operator CA issued outside estd);
+  - `unauthorized`, for another CA's certificates; `malformedRequest`, for a request it can't parse.
+
+  Nonces aren't supported; responses are fresh per request anyway.
+- **The CA certificate must allow CRL signing** (`keyUsage` with `cRLSign`): estd refuses to start otherwise, rather
+  than issue certificates pointing at a CRL it could never produce. `scripts/gen-dev-certs.sh` creates its dev CA
+  with `keyCertSign,cRLSign` and enables `revocation` in `config.json` (port 8080).
+
+### Revoking certificates: `estd revoke`
+
+Operators revoke certificates themselves, e.g. for a compromised key or a decommissioned or stolen cabinet:
+
+```bash
+estd revoke -config /etc/estd/config.json -serial 4E7B7734EADE164A   -reason keyCompromise -comment "INC-1042"
+estd revoke -config /etc/estd/config.json -device acme/AG-000123     -reason cessationOfOperation
+```
+
+- `-serial` revokes one certificate (hex, with or without colons, as `openssl x509 -serial` prints it). `-device
+  <vendor>/<serial>` revokes every certificate estd issued to that machine: its bootstrap certificate and all renewals.
+- Reasons (RFC 5280): `unspecified` (default), `keyCompromise`, `affiliationChanged`, `superseded`,
+  `cessationOfOperation`. `certificateHold` isn't offered: estd's revocations are permanent.
+- It lists what it will revoke (skipping what's already revoked) and asks for confirmation; `-yes` skips the prompt.
+  Only certificates estd issued can be revoked this way.
+- It writes the same records a re-bootstrap does, so a **running estd** refuses the certificates immediately and its
+  next CRL and OCSP answers include them, with the reason; no restart.
+- **Revoking isn't decommissioning.** A machine still listed in its vendor's device metadata can bootstrap again with
+  its factory certificate (after a RAM clear, say), and `estd revoke -device` warns when that's the case. To
+  decommission a machine, also have it removed from the metadata (`vendorca unship`): then its bootstrap is refused.
+
+Checking with `openssl`, as a relying party would:
+
+```bash
+curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text
+openssl ocsp -issuer ca.crt -cert ldevid.crt -url http://localhost:8080/ocsp -CAfile ca.crt
+openssl verify -crl_check -CAfile ca.crt -CRLfile crl.pem ldevid.crt    # "certificate revoked" after a re-bootstrap
+```
 
 `scripts/gen-dev-certs.sh` builds a simulated vendor and its production line with `vendorca` and `egm` (so it needs
 Go as well as `openssl`):
@@ -429,23 +495,22 @@ with two machines (see [Vendor bootstrap](#vendor-bootstrap-factory-certificates
 
 ```bash
 scripts/gen-dev-certs.sh ./.devcerts
-docker run --rm -p 8443:8443 \
+docker run --rm -p 8443:8443 -p 8080:8080 \
   -v "$(pwd)/.devcerts:/etc/estd:ro" \
   -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
   ghcr.io/ffbarrie/est:develop
 
 # from another terminal:
 curl --cacert ./.devcerts/server.crt https://localhost:8443/.well-known/est/cacerts
+curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # revocation list
 ```
 
 ## Future work
 
-- **Publish revocations (CRL/OCSP).** Every revocation estd records must also produce a revocation entry that other
-  relying parties can check — a CRL entry and/or an OCSP response — so that G2S hosts and other systems trusting the
-  operator's CA reject a superseded certificate, not just estd. Depending on the backend this means estd signing and
-  serving a CRL (and possibly running an OCSP responder) for the `local` CA, `openssl ca -revoke` plus `-gencrl` for
-  the `openssl` backend, and EJBCA's REST revoke for the `ejbca` backend, with issued certificates carrying the
-  matching CRL Distribution Points / Authority Information Access (OCSP) extensions.
+- **Publish revocations from the other backends.** Done for the `local` CA (see
+  [Publishing revocations](#publishing-revocations-crl-and-ocsp)). Next: `openssl ca -revoke` plus `-gencrl` for the
+  `openssl` backend (and CRL Distribution Points / OCSP in its `est_extensions`), then EJBCA's REST revoke for the
+  `ejbca` backend, where EJBCA publishes CRLs and answers OCSP itself.
 - **Hold re-bootstraps for approval.** An optional policy returning `202` + `Retry-After` for a repeat bootstrap until
   an operator approves it.
 - **Signed vendor metadata** and **revocation checking of factory certificates** (see

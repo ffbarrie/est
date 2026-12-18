@@ -31,6 +31,13 @@ type LocalCA struct {
 	// clock drift between the CA and the relying party. Defaults to 5
 	// minutes when zero.
 	NotBeforeSkew time.Duration
+
+	// CRLDistributionPoints and OCSPServers, when set, are published in
+	// every issued certificate (CRL Distribution Points and Authority
+	// Information Access) so relying parties know where to check
+	// revocation (see internal/revocation).
+	CRLDistributionPoints []string
+	OCSPServers           []string
 }
 
 // NewLocalCA constructs a LocalCA. cert and key are the CA's own
@@ -142,6 +149,8 @@ func (l *LocalCA) IssueCertificate(ctx context.Context, csr *x509.CertificateReq
 		IsCA:                  false,
 		SubjectKeyId:          skid,
 		AuthorityKeyId:        l.cert.SubjectKeyId,
+		CRLDistributionPoints: l.CRLDistributionPoints,
+		OCSPServer:            l.OCSPServers,
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, template, l.cert, csr.PublicKey, l.key)
