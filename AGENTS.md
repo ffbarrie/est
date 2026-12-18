@@ -32,6 +32,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
+cmd/vendorca/           simulated vendor factory PKI CLI (init, issue) — not part of estd
 internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -41,6 +42,7 @@ internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/config/        JSON config loading + validation
+internal/vendorpki/     two-tier factory CA + 802.1AR-style factory certs, used by vendorca
 ```
 
 ## Conventions and constraints (don't relitigate these without asking)
@@ -124,6 +126,12 @@ internal/config/        JSON config loading + validation
   authenticated client certificate. Not a general policy engine — mismatches are
   rejected outright (403), not partially honored. An operational certificate is never
   a licence to enroll other identities; only vendor bootstrap issues a new identity.
+- **`vendorca`/`internal/vendorpki` simulate a different organization** (the device
+  manufacturer). Keep them independent of estd's packages (`internal/ca`, `internal/estapi`,
+  …): estd must only ever consume their outputs (root certificate, device chains,
+  metadata files), never their code. One in-process `crypto/x509` implementation is
+  enough — the vendor side deliberately does *not* get pluggable backends. Factory
+  identities and PKIs are never overwritten.
 - **Avoid third-party dependencies where the stdlib covers it.** The one exception is
   `golang.org/x/crypto/cryptobyte` (used in `internal/pkcs7` and `internal/csrattrs`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length
