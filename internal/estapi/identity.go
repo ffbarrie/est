@@ -30,8 +30,9 @@ func peerCertificate(r *http.Request) (*x509.Certificate, error) {
 // device serial bound in at bootstrap enrollment; empty on both sides for
 // non-device clients), and an identical SAN set (DNSNames, IPAddresses,
 // EmailAddresses and URIs, compared as a set). This is the deliberately
-// simple v1 policy for /simplereenroll — anything else is rejected rather
-// than partially honored.
+// simple v1 policy for operational clients on both /simpleenroll and
+// /simplereenroll — anything else is rejected rather than partially
+// honored.
 func identitiesMatch(peer *x509.Certificate, csr *x509.CertificateRequest) bool {
 	if peer.Subject.CommonName != csr.Subject.CommonName {
 		return false

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -134,5 +135,94 @@ func TestFileStore_ConcurrentPuts(t *testing.T) {
 		if strings.Contains(e.Name(), ".tmp-") {
 			t.Errorf("leaked temp file: %s", e.Name())
 		}
+	}
+}
+
+func TestFileStore_GetMetadata(t *testing.T) {
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := fs.GetMetadata(ctx, big.NewInt(1)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing metadata err = %v, want ErrNotFound", err)
+	}
+	if _, err := fs.GetCertificate(ctx, big.NewInt(1)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing certificate err = %v, want ErrNotFound", err)
+	}
+
+	cert := genTestCert(t, 7)
+	meta := Metadata{Requester: "egm", Vendor: "acme", DeviceSerial: "AG-1", DeviceAttributes: map[string]string{"k": "v"}}
+	if err := fs.PutCertificate(ctx, big.NewInt(7), cert.Raw, meta); err != nil {
+		t.Fatalf("PutCertificate: %v", err)
+	}
+	got, err := fs.GetMetadata(ctx, big.NewInt(7))
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+	if got.Vendor != "acme" || got.DeviceSerial != "AG-1" || got.DeviceAttributes["k"] != "v" {
+		t.Errorf("metadata = %+v", got)
+	}
+}
+
+func TestFileStore_DeviceIndex(t *testing.T) {
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	cert := genTestCert(t, 1)
+	put := func(serial int64, vendor, device string) {
+		t.Helper()
+		if err := fs.PutCertificate(ctx, big.NewInt(serial), cert.Raw, Metadata{Vendor: vendor, DeviceSerial: device}); err != nil {
+			t.Fatalf("PutCertificate(%d): %v", serial, err)
+		}
+	}
+	put(10, "acme", "AG/1 weird:chars") // device serials are hex-encoded into file names
+	put(11, "acme", "AG/1 weird:chars")
+	put(11, "acme", "AG/1 weird:chars") // re-put doesn't duplicate the index entry
+	put(12, "other", "AG/1 weird:chars")
+	put(13, "", "")
+
+	got, err := fs.CertificatesForDevice(ctx, "acme", "AG/1 weird:chars")
+	if err != nil {
+		t.Fatalf("CertificatesForDevice: %v", err)
+	}
+	if len(got) != 2 || got[0].Int64() != 10 || got[1].Int64() != 11 {
+		t.Errorf("acme device certs = %v, want [10 11]", got)
+	}
+	if got, _ := fs.CertificatesForDevice(ctx, "acme", "unknown"); len(got) != 0 {
+		t.Errorf("unknown device certs = %v, want none", got)
+	}
+
+	if err := fs.PutCertificate(ctx, big.NewInt(14), cert.Raw, Metadata{Vendor: "../x", DeviceSerial: "D"}); err == nil {
+		t.Error("expected error for path-like vendor in device index")
+	}
+}
+
+func TestFileStore_Revocation(t *testing.T) {
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	serial := big.NewInt(99)
+
+	if rev, err := fs.Revocation(ctx, serial); err != nil || rev != nil {
+		t.Fatalf("before revoke: rev=%v err=%v, want nil, nil", rev, err)
+	}
+	first := Revocation{RevokedAt: time.Now().Truncate(time.Second), Reason: "superseded", SupersededBy: "abc"}
+	if err := fs.Revoke(ctx, serial, first); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	if err := fs.Revoke(ctx, serial, Revocation{Reason: "second"}); err != nil {
+		t.Fatalf("second Revoke: %v", err)
+	}
+	rev, err := fs.Revocation(ctx, serial)
+	if err != nil || rev == nil {
+		t.Fatalf("Revocation: rev=%v err=%v", rev, err)
+	}
+	if rev.Reason != "superseded" || rev.SupersededBy != "abc" || !rev.RevokedAt.Equal(first.RevokedAt) {
+		t.Errorf("revocation = %+v, want the first record kept", rev)
 	}
 }

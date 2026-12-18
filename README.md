@@ -13,14 +13,19 @@ REST API. See [CA backends](#ca-backends) below.
   to extend without a redesign).
 - **Auth:** mutual TLS only, for every endpoint. `/cacerts` and `/csrattrs` accept an anonymous connection (no client
   certificate) per RFC 7030 — that's their bootstrap use case. `/simpleenroll` and `/simplereenroll` require a client
-  certificate the server already trusts.
+  certificate the server already trusts, and an operational client certificate only ever entitles its holder to a
+  certificate for **its own identity** (same Subject CN, subject `serialNumber` and SAN set) on either endpoint.
+- **Revocation:** estd revokes a device's earlier certificates when the device bootstraps again (e.g. after a RAM
+  clear) and refuses revoked certificates on `/simpleenroll` and `/simplereenroll`. This is enforced by estd only — it
+  is not yet pushed to the CA backend or published as a CRL, so other relying parties don't see it. See
+  [RAM clears and re-bootstrap](#ram-clears-and-re-bootstrap).
 - **Vendor bootstrap:** optional per-manufacturer trust pools for device factory certificates (IDevIDs), gated by
   vendor-supplied device metadata. See [Vendor bootstrap](#vendor-bootstrap-factory-certificates) below.
 - **CA backend:** pluggable via `ca_backend` in config — `"local"` (`crypto/x509`-based, default), `"openssl"`
   (shells out to `openssl ca`), or `"ejbca"` (EJBCA's REST API). See [CA backends](#ca-backends) below; a fourth
   implementation would be just as easy to add behind the same `ca.CABackend` interface, with no HTTP-layer changes.
-- **Storage:** issued certificates and CSRs are written to local files (see `internal/store`) — a deliberate
-  placeholder, expected to be swapped for something heavier later.
+- **Storage:** issued certificates, CSRs, a per-device certificate index and revocation records are written to local
+  files (see `internal/store`) — a deliberate placeholder, expected to be swapped for something heavier later.
 
 Relevant RFCs, in the order they matter here: RFC 7030 (the base EST spec), RFC 8951 (clarifies base64 encoding and
 retires the `Content-Transfer-Encoding` header), RFC 9908 (clarifies and extends the `/csrattrs` response format).
@@ -200,15 +205,36 @@ Rejections are `403` with a short reason, and are logged. Further rules:
   effect without a restart. If a changed file doesn't parse, the previous records stay in effect and the error is
   logged. Replace the file atomically (write a temp file, then `mv`).
 - **What's recorded.** The stored `.json` metadata for each bootstrap-issued certificate includes `Vendor`,
-  `DeviceSerial`, `DeviceModel` and `DeviceAttributes`.
-- **Operational clients are unchanged.** Certificates chaining to `client_ca_files` behave exactly as without
-  vendors — including the known gap that any such certificate may `/simpleenroll` for any identity.
+  `DeviceSerial`, `DeviceModel` and `DeviceAttributes`. Certificates renewed from it carry the same device link.
+- **Operational clients** (certificates chaining to `client_ca_files`) may only enroll or renew their own identity,
+  with or without vendors configured.
 - **openssl backend:** the CA policy must keep `serialNumber` (`serialNumber = optional` under the policy section, as
   in [openssl-ca.example.cnf](openssl-ca.example.cnf)); otherwise issued certificates lose the device serial and
   later re-enrollment fails the identity check.
 
 Not yet covered: the metadata channel itself is a trusted file — signing it (so a tampered file is detected) and
 revocation checking of factory certificates are open follow-ups.
+
+### RAM clears and re-bootstrap
+
+A RAM clear returns a slot machine to its factory state: its operational certificate, key and the operator's trust
+anchor are gone, and only the factory certificate remains. The machine bootstraps again exactly as on day one —
+`/simpleenroll` with its factory certificate, under the same three checks. Repeat bootstraps are allowed, and:
+
+- **Earlier certificates are revoked.** Every certificate on record for that vendor and device serial — from earlier
+  bootstraps and from renewals of them — is revoked once the new one is stored, with reason
+  `superseded: device re-bootstrapped` and the replacing serial. A device therefore has exactly one live certificate.
+  Bootstraps of the same device are serialized, so concurrent retries can't leave two live certificates.
+- **Revoked certificates are refused** on `/simpleenroll` and `/simplereenroll` (`403`). Only certificates estd
+  itself issued (byte-for-byte match in its store) are subject to this; certificates minted directly by the operator's
+  CA are unaffected.
+- **Re-bootstraps are flagged.** The log line is a `WARN` `re-bootstrap enrollment` (vs `INFO` `bootstrap
+  enrollment`) with the counts of prior and newly revoked certificates, and the stored metadata has
+  `"Rebootstrap": true` plus `SupersededCertificates`, for matching against RAM-clear records.
+
+Revocation is currently known only to estd: no CRL is published and the CA backend isn't told, so other systems that
+trust the operator's CA (e.g. G2S hosts) will accept a superseded certificate until it expires. See
+[Future work](#future-work).
 
 `scripts/gen-dev-certs.sh` generates a simulated vendor (`vendors/acme-idevid-ca.*`, `vendors/acme-devices.json`)
 and two factory certificates: `devices/AG-000123.*` (registered) and `devices/AG-999999.*` (genuine but not
@@ -258,6 +284,19 @@ docker run --rm -p 8443:8443 \
 # from another terminal:
 curl --cacert ./.devcerts/server.crt https://localhost:8443/.well-known/est/cacerts
 ```
+
+## Future work
+
+- **Publish revocations (CRL/OCSP).** Every revocation estd records must also produce a revocation entry that other
+  relying parties can check — a CRL entry and/or an OCSP response — so that G2S hosts and other systems trusting the
+  operator's CA reject a superseded certificate, not just estd. Depending on the backend this means estd signing and
+  serving a CRL (and possibly running an OCSP responder) for the `local` CA, `openssl ca -revoke` plus `-gencrl` for
+  the `openssl` backend, and EJBCA's REST revoke for the `ejbca` backend, with issued certificates carrying the
+  matching CRL Distribution Points / Authority Information Access (OCSP) extensions.
+- **Hold re-bootstraps for approval.** An optional policy returning `202` + `Retry-After` for a repeat bootstrap until
+  an operator approves it.
+- **Signed vendor metadata** and **revocation checking of factory certificates** (see
+  [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
 
 ## Architecture
 

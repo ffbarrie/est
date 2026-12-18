@@ -106,11 +106,24 @@ internal/config/        JSON config loading + validation
   never read from the record. Anchors may not overlap between vendors or with
   `client_ca_files` (startup error), and an ambiguous chain is rejected, not
   guessed. `devices.Registry` is an extension seam like `Store`.
-- **`/simplereenroll` identity check is intentionally simple** (`internal/estapi/identity.go`):
+- **Re-bootstrap revokes; revocation is estd-enforced only.** A device's certificates
+  are indexed by (vendor, device serial) in the store, and renewals inherit the link
+  from the client certificate's stored metadata. A bootstrap of a device that already
+  has certificates (e.g. after a RAM clear) is allowed, flagged (`Rebootstrap`,
+  `SupersededCertificates`, a WARN log), and revokes every earlier unrevoked one *after*
+  the new certificate is stored; bootstraps of one device are serialized
+  (`Server.lockDevice`). Revoked certificates are refused on both enroll endpoints, but
+  only for certificates estd issued (DER compared, not just serial). Nothing is pushed to
+  the CA backend or published as a CRL yet — don't describe it as such. Planned
+  (README "Future work"): every revocation should also create a CRL/OCSP entry so
+  other relying parties see it.
+- **Enrollment identity check is intentionally simple** (`internal/estapi/identity.go`),
+  and applies to operational clients on **both** `/simpleenroll` and `/simplereenroll`:
   exact CommonName match, exact subject serialNumber match (the device serial
   bound at bootstrap), plus an identical SAN set between the CSR and the
   authenticated client certificate. Not a general policy engine — mismatches are
-  rejected outright (403), not partially honored.
+  rejected outright (403), not partially honored. An operational certificate is never
+  a licence to enroll other identities; only vendor bootstrap issues a new identity.
 - **Avoid third-party dependencies where the stdlib covers it.** The one exception is
   `golang.org/x/crypto/cryptobyte` (used in `internal/pkcs7` and `internal/csrattrs`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length
