@@ -171,7 +171,7 @@ Each manufacturer is configured as a vendor with its own trust pool and its own 
   {
     "id": "acme",
     "name": "Acme Gaming",
-    "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+    "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
     "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
   }
 ]
@@ -269,8 +269,23 @@ vendor root, so a machine presenting `idevid.crt` alone fails the handshake. Wit
 `--cert <machine>/factory/idevid-chain.pem --key <machine>/factory/idevid.key`. Nothing is ever overwritten: a vendor
 PKI, a machine's factory key and its factory certificate are permanent.
 
-`scripts/gen-dev-certs.sh` still generates its own simpler, single-tier vendor CA with `openssl`; moving it onto these
-tools (along with a `vendorca ship` command that writes operator metadata files) is a next step.
+**Shipping: the metadata channel, from the vendor's side.** When machines ship, the vendor tells the operator which
+serials to expect by writing that operator's device metadata file — exactly the file estd reads as the vendor's
+`device_metadata_file`:
+
+```bash
+./vendorca ship   -dir ./acme-pki -operator casino-a -out casino-a/acme-devices.json \
+                  -serial AG-000123,AG-000124 -model "Phoenix 27" -attr cabinet=upright
+./vendorca unship -dir ./acme-pki -operator casino-a -out casino-a/acme-devices.json -serial AG-000124
+```
+
+- Only serials **this factory CA issued** can be shipped, and the whole shipment is refused if any serial fails.
+- A serial is **at one operator at a time**. The vendor's ledger (`<pki>/shipments.json`) records where each machine
+  went, and shipping it to a different operator is refused until it has been `unship`ped from the current one. A
+  transfer between casinos is `unship` from the old operator, then `ship` to the new one, so no machine is expected by
+  two casinos at once.
+- `ship` adds or updates records and keeps existing ones; `unship` removes records. The file is written atomically
+  (sorted by serial), so a running estd hot-reloads a complete file.
 
 ### RAM clears and re-bootstrap
 
@@ -293,15 +308,23 @@ Revocation is currently known only to estd: no CRL is published and the CA backe
 trust the operator's CA (e.g. G2S hosts) will accept a superseded certificate until it expires. See
 [Future work](#future-work).
 
-`scripts/gen-dev-certs.sh` generates a simulated vendor (`vendors/acme-idevid-ca.*`, `vendors/acme-devices.json`)
-and two factory certificates: `devices/AG-000123.*` (registered) and `devices/AG-999999.*` (genuine but not
-registered), wired into both generated configs. For example:
+`scripts/gen-dev-certs.sh` builds a simulated vendor and its production line with `vendorca` and `egm` (so it needs
+Go as well as `openssl`):
+
+- `vendor-pki/acme/` — Acme Gaming's two-tier factory CA (the vendor's side).
+- `machines/AG-000123/` — a machine that went through the factory flow **and was shipped** to this operator.
+- `machines/AG-999999/` — a genuine Acme machine that was **not** shipped here.
+- `vendors/acme-root.crt` and `vendors/acme-devices.json` — what the operator received: the vendor root (out of band)
+  and the metadata from `vendorca ship`. Both generated configs point their `vendors` entry at these.
+
+For example:
 
 ```bash
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout op.key \
   -subj "/CN=egm-ag-000123/serialNumber=AG-000123" -outform DER -out op.csr
 base64 op.csr | curl --cacert .devcerts/ca.crt \
-  --cert .devcerts/devices/AG-000123.crt --key .devcerts/devices/AG-000123.key \
+  --cert .devcerts/machines/AG-000123/factory/idevid-chain.pem \
+  --key .devcerts/machines/AG-000123/factory/idevid.key \
   -H 'Content-Type: application/pkcs10' --data-binary @- \
   https://localhost:8443/.well-known/est/simpleenroll
 ```
@@ -328,7 +351,8 @@ mkdir -p ./data && chown 65532:65532 ./data   # or: chmod a+rwX ./data for a qui
 ```
 
 For a quick local try with throwaway dev certs, [scripts/gen-dev-certs.sh](scripts/gen-dev-certs.sh) generates a
-test CA, server cert, and client cert (the same recipe used to verify every change to this server), plus a matching
+test CA, server cert, and client cert (the same recipe used to verify every change to this server), a simulated vendor
+with two machines (see [Vendor bootstrap](#vendor-bootstrap-factory-certificates); requires Go), plus a matching
 `config.json`:
 
 ```bash

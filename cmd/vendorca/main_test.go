@@ -30,6 +30,8 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	chainOut := filepath.Join(work, "chain.pem")
+	metaA := filepath.Join(work, "casino-a.json")
+	metaB := filepath.Join(work, "casino-b.json")
 
 	cases := []struct {
 		name     string
@@ -53,6 +55,15 @@ func TestRun(t *testing.T) {
 		{"issue", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123", "-cn", "Phoenix 27"}, 0, "SERIALNUMBER=AG-000123"},
 		{"issue same serial", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123"}, 1, ""},
 		{"bad flag", []string{"issue", "-nope"}, 2, ""},
+		{"ship missing flags", []string{"ship", "-dir", pki, "-operator", "casino-a"}, 2, ""},
+		{"ship bad attr", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123", "-attr", "nokey"}, 2, ""},
+		{"ship never issued", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-404"}, 1, ""},
+		{"ship", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123,AG-000777", "-model", "Phoenix 27", "-attr", "cabinet=upright"}, 0, "Shipped 2"},
+		{"ship elsewhere", []string{"ship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 1, ""},
+		{"unship missing flags", []string{"unship", "-dir", pki}, 2, ""},
+		{"unship wrong operator", []string{"unship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 1, ""},
+		{"unship", []string{"unship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123"}, 0, "Removed 1"},
+		{"ship after transfer", []string{"ship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 0, "Shipped 1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,6 +84,13 @@ func TestRun(t *testing.T) {
 	}
 	if err := m.InstallFactoryCert(chainPEM, readRoot(pki)); err != nil {
 		t.Errorf("install signed chain: %v", err)
+	}
+	// After the transfer each casino expects exactly its own machines.
+	for path, want := range map[string]string{metaA: "AG-000777", metaB: "AG-000123"} {
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), want) || strings.Count(string(data), "serial_number") != 1 {
+			t.Errorf("%s = %s (err %v), want only %s", path, data, err, want)
+		}
 	}
 	// The issue shortcut produced a complete machine.
 	issued := egm.Open(filepath.Join(out, "AG-000123"))

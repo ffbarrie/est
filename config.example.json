@@ -15,7 +15,7 @@
     {
       "id": "acme",
       "name": "Acme Gaming",
-      "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+      "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     }
   ],

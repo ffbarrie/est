@@ -23,8 +23,8 @@ go vet ./...
 
 There is no `Makefile` — the above are the actual commands, run directly.
 
-Manual end-to-end verification (mTLS, real certs) requires generating a test CA,
-server cert, and client cert with `openssl`, then exercising `/cacerts`,
+Manual end-to-end verification (mTLS, real certs): `scripts/gen-dev-certs.sh` generates
+a test CA, server and client certs, a simulated vendor and two machines; then exercise `/cacerts`,
 `/simpleenroll`, and `/simplereenroll` with `curl --cert/--key/--cacert`. See git
 history / PR description for the exact recipe if you need to redo this by hand.
 
@@ -32,7 +32,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
-cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue) — not part of estd
+cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
 cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, status) — not part of estd
 internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
@@ -43,7 +43,7 @@ internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/config/        JSON config loading + validation
-internal/vendorpki/     two-tier factory CA; strict CSR signing into 802.1AR-style factory certs
+internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
 internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage
 ```
 
@@ -142,6 +142,14 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   the file-backed simulation. Factory signing is strict: proof of possession, CSR subject
   `serialNumber` exactly equal to the line's serial, and each serial issued only once
   (`<pki>/issued/<serial>.crt`); only the serial and public key are taken from the CSR.
+- **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
+  own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
+  `internal/devices`; the file format is the contract. Only issued serials ship, a serial
+  is at one operator at a time (ledger `<pki>/shipments.json`; transfer = `unship` then
+  `ship`), and files are replaced atomically because estd hot-reloads them.
+- **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
+  `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
+  (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.
 - **Avoid third-party dependencies where the stdlib covers it.** The one exception is
   `golang.org/x/crypto/cryptobyte` (used in `internal/pkcs7` and `internal/csrattrs`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length
