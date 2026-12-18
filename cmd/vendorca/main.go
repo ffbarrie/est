@@ -8,6 +8,8 @@
 //	vendorca init  -dir <pki-dir> -vendor "Acme Gaming"
 //	vendorca sign  -dir <pki-dir> -csr req.pem -serial AG-000123 -out chain.pem [-cn "Phoenix 27"]
 //	vendorca issue -dir <pki-dir> -out <machines-dir> -serial AG-000123 [-cn "Phoenix 27"]
+//	vendorca ship   -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...] [-model M] [-attr k=v ...]
+//	vendorca unship -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...]
 //
 // "sign" is the factory CA's real job: a machine (see cmd/egm) generates
 // its key and CSR, and the factory CA certifies it. "issue" is a test-setup
@@ -22,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ffbarrie/est/internal/egm"
 	"github.com/ffbarrie/est/internal/vendorpki"
@@ -37,6 +40,8 @@ Commands:
   init   create a two-tier factory CA (root + issuing CA)
   sign   sign a machine's factory CSR (strict: CSR serial must equal -serial)
   issue  shortcut: create a machine, sign its CSR and install the result
+  ship   tell an operator which machines to expect (writes its device metadata file)
+  unship remove machines from an operator's metadata (transfer or retirement)
 
 Run "vendorca <command> -h" for a command's flags.
 `
@@ -53,6 +58,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSign(args[1:], stdout, stderr)
 	case "issue":
 		return runIssue(args[1:], stdout, stderr)
+	case "ship":
+		return runShip(args[1:], stdout, stderr)
+	case "unship":
+		return runUnship(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -181,4 +190,80 @@ func readRoot(pkiDir string) *x509.Certificate {
 		return nil
 	}
 	return c
+}
+
+// listFlag collects a repeatable flag; each value may also be
+// comma-separated.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}
+
+func runShip(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "factory PKI directory (required)")
+	operator := fs.String("operator", "", "receiving operator's ID in the vendor's ledger, e.g. casino-a (required)")
+	out := fs.String("out", "", "the operator's device metadata file to create or update (required)")
+	model := fs.String("model", "", "model recorded for every machine in this shipment")
+	var serials, attrs listFlag
+	fs.Var(&serials, "serial", "serial number to ship; repeat or comma-separate (required)")
+	fs.Var(&attrs, "attr", "key=value attribute recorded for every machine; repeatable")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" || *operator == "" || *out == "" || len(serials) == 0 {
+		fmt.Fprintln(stderr, "vendorca ship: -dir, -operator, -out and at least one -serial are required")
+		fs.Usage()
+		return 2
+	}
+	attributes := map[string]string{}
+	for _, a := range attrs {
+		k, v, ok := strings.Cut(a, "=")
+		if !ok || k == "" {
+			fmt.Fprintf(stderr, "vendorca ship: -attr %q must be key=value\n", a)
+			return 2
+		}
+		attributes[k] = v
+	}
+	if err := vendorpki.Ship(*dir, vendorpki.ShipOptions{
+		Operator: *operator, MetadataFile: *out, Serials: serials, Model: *model, Attributes: attributes,
+	}); err != nil {
+		fmt.Fprintln(stderr, "vendorca ship:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Shipped %d machine(s) to %s: %s\n", len(serials), *operator, strings.Join(serials, ", "))
+	fmt.Fprintf(stdout, "Operator metadata file: %s\n", *out)
+	return 0
+}
+
+func runUnship(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("unship", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "factory PKI directory (required)")
+	operator := fs.String("operator", "", "operator the machines are currently shipped to (required)")
+	out := fs.String("out", "", "that operator's device metadata file (required)")
+	var serials listFlag
+	fs.Var(&serials, "serial", "serial number to remove; repeat or comma-separate (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" || *operator == "" || *out == "" || len(serials) == 0 {
+		fmt.Fprintln(stderr, "vendorca unship: -dir, -operator, -out and at least one -serial are required")
+		fs.Usage()
+		return 2
+	}
+	if err := vendorpki.Unship(*dir, *operator, *out, serials); err != nil {
+		fmt.Fprintln(stderr, "vendorca unship:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Removed %d machine(s) from %s: %s\n", len(serials), *operator, strings.Join(serials, ", "))
+	return 0
 }

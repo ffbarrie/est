@@ -7,7 +7,10 @@
 #   output-dir defaults to ./.devcerts (gitignored).
 #
 # Writes ca.{key,crt}, server.{key,crt}, client.{key,crt}, and a matching
-# config.json (with store_dir under <output-dir>/data) into output-dir.
+# config.json (with store_dir under <output-dir>/data) into output-dir, plus
+# a simulated vendor, two machines and an openssl-ca directory (see below).
+# Requires openssl and Go (the vendor and machines are built with the repo's
+# cmd/vendorca and cmd/egm).
 
 set -euo pipefail
 
@@ -42,41 +45,45 @@ openssl x509 -req -in "$OUT_DIR/client.csr" \
   -out "$OUT_DIR/client.crt" -days 365 2>/dev/null
 rm -f "$OUT_DIR/client.csr"
 
-# A simulated device manufacturer ("Acme Gaming") with its own factory-
-# certificate (IDevID) CA, independent of the operator's CA above, plus:
-#   devices/AG-000123.{key,crt}  factory cert for a device Acme has registered
-#   devices/AG-999999.{key,crt}  factory cert for a genuine Acme device that
-#                                was NOT shipped to this operator
-#   vendors/acme-devices.json    Acme's device metadata (the second channel)
-# The device serial number is in the subject serialNumber attribute
-# (OID 2.5.4.5), where IEEE 802.1AR places it.
-mkdir -p "$OUT_DIR/vendors" "$OUT_DIR/devices"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-  -keyout "$OUT_DIR/vendors/acme-idevid-ca.key" -out "$OUT_DIR/vendors/acme-idevid-ca.crt" \
-  -days 3650 -subj "/O=Acme Gaming/CN=Acme Gaming IDevID CA" 2>/dev/null
+# A simulated device manufacturer ("Acme Gaming") and its production line,
+# built with the repo's own simulators (cmd/vendorca, cmd/egm) — the same
+# flow a real vendor and machine would follow:
+#   vendor-pki/acme/                two-tier factory CA (root + issuing CA);
+#                                   the vendor's side, never mounted into estd's view
+#   machines/AG-000123/factory/     a machine shipped to this operator
+#   machines/AG-999999/factory/     a genuine Acme machine NOT shipped here
+#   vendors/acme-root.crt           the vendor root, as delivered to the operator
+#   vendors/acme-devices.json       Acme's device metadata for this operator
+# Each machine generates its own key and CSR; the factory CA signs it with a
+# strict serial check; the machine installs the chain. Requires Go.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TOOLS_DIR="$(mktemp -d)"
+trap 'rm -rf "$TOOLS_DIR"' EXIT
+(cd "$REPO_ROOT" && go build -o "$TOOLS_DIR/vendorca" ./cmd/vendorca && go build -o "$TOOLS_DIR/egm" ./cmd/egm)
+VENDORCA="$TOOLS_DIR/vendorca"
+EGM="$TOOLS_DIR/egm"
+
+mkdir -p "$OUT_DIR/vendors" "$OUT_DIR/machines"
+"$VENDORCA" init -dir "$OUT_DIR/vendor-pki/acme" -vendor "Acme Gaming" >/dev/null
 for serial in AG-000123 AG-999999; do
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "$OUT_DIR/devices/$serial.key" -out "$OUT_DIR/devices/$serial.csr" \
-    -subj "/O=Acme Gaming/CN=Acme Gaming EGM/serialNumber=$serial" 2>/dev/null
-  openssl x509 -req -in "$OUT_DIR/devices/$serial.csr" \
-    -CA "$OUT_DIR/vendors/acme-idevid-ca.crt" -CAkey "$OUT_DIR/vendors/acme-idevid-ca.key" -CAcreateserial \
-    -out "$OUT_DIR/devices/$serial.crt" -days 3650 \
-    -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth") 2>/dev/null
-  rm -f "$OUT_DIR/devices/$serial.csr"
+  "$EGM" factory-csr -dir "$OUT_DIR/machines/$serial" -serial "$serial" -out "$TOOLS_DIR/$serial.csr" >/dev/null
+  "$VENDORCA" sign -dir "$OUT_DIR/vendor-pki/acme" -csr "$TOOLS_DIR/$serial.csr" -serial "$serial" \
+    -cn "Phoenix 27" -out "$TOOLS_DIR/$serial-chain.pem" >/dev/null
+  "$EGM" factory-install -dir "$OUT_DIR/machines/$serial" -chain "$TOOLS_DIR/$serial-chain.pem" \
+    -root "$OUT_DIR/vendor-pki/acme/root.crt" >/dev/null
 done
-cat > "$OUT_DIR/vendors/acme-devices.json" <<EOF
-{
-  "devices": [
-    {"serial_number": "AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
-  ]
-}
-EOF
+# The operator receives the vendor root out of band, and the metadata for
+# the machines shipped to it. AG-999999 is never shipped here.
+cp "$OUT_DIR/vendor-pki/acme/root.crt" "$OUT_DIR/vendors/acme-root.crt"
+chmod 0644 "$OUT_DIR/vendors/acme-root.crt"
+"$VENDORCA" ship -dir "$OUT_DIR/vendor-pki/acme" -operator dev-casino -out "$OUT_DIR/vendors/acme-devices.json" \
+  -serial AG-000123 -model "Phoenix 27" -attr cabinet=upright >/dev/null
 
 VENDORS_JSON='"vendors": [
     {
       "id": "acme",
       "name": "Acme Gaming",
-      "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+      "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     }
   ]'
