@@ -62,7 +62,7 @@ func TestHandleSimpleEnroll_IssueCertificateGenericError(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device.example.test", nil)))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestHandleSimpleEnroll_InvalidCSRSignatureMapsTo400(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device.example.test", nil)))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestHandleSimpleEnroll_StorePutCSRError(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device.example.test", nil)))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestHandleSimpleEnroll_StorePutCertificateError(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device.example.test", nil)))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestHandleSimpleEnroll_EncodeIssuedCertificateError(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device.example.test", nil)))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}

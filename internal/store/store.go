@@ -7,9 +7,14 @@ package store
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"math/big"
 	"time"
 )
+
+// ErrNotFound indicates no record exists for the requested certificate
+// serial number.
+var ErrNotFound = errors.New("store: not found")
 
 // Metadata records context about a CSR or certificate beyond its raw DER.
 type Metadata struct {
@@ -21,19 +26,66 @@ type Metadata struct {
 	RemoteAddr string
 	ReceivedAt time.Time
 
-	// The fields below are set only for a bootstrap enrollment
-	// authenticated with a vendor's factory certificate: which vendor,
-	// and that vendor's metadata record for the device.
-	Vendor           string            `json:",omitempty"`
-	DeviceSerial     string            `json:",omitempty"`
+	// Vendor and DeviceSerial link a certificate to a device. They are set
+	// for a bootstrap enrollment authenticated with a vendor's factory
+	// certificate, and carried forward to every certificate later renewed
+	// from it, so all of a device's certificates can be found (and
+	// revoked) together.
+	Vendor       string `json:",omitempty"`
+	DeviceSerial string `json:",omitempty"`
+
+	// DeviceModel and DeviceAttributes are the vendor's metadata record
+	// for the device at bootstrap time.
 	DeviceModel      string            `json:",omitempty"`
 	DeviceAttributes map[string]string `json:",omitempty"`
+
+	// Rebootstrap is true when this certificate came from a bootstrap
+	// enrollment of a device that already had certificates on record —
+	// typically after a RAM clear. SupersededCertificates lists the
+	// (hex) serial numbers of the earlier certificates revoked as a
+	// result.
+	Rebootstrap            bool     `json:",omitempty"`
+	SupersededCertificates []string `json:",omitempty"`
+}
+
+// Revocation records that a certificate was revoked by this server.
+type Revocation struct {
+	RevokedAt time.Time
+	Reason    string
+
+	// SupersededBy is the hex serial number of the certificate that
+	// replaced the revoked one, if any.
+	SupersededBy string `json:",omitempty"`
 }
 
 // Store persists CSRs and issued certificates, keyed by certificate serial
-// number.
+// number, along with the device index and revocation records the server
+// enforces.
 type Store interface {
 	PutCSR(ctx context.Context, serial *big.Int, csrDER []byte, meta Metadata) error
+
+	// PutCertificate stores certDER and meta. If meta.DeviceSerial is set,
+	// the certificate is also indexed under (meta.Vendor,
+	// meta.DeviceSerial) for CertificatesForDevice.
 	PutCertificate(ctx context.Context, serial *big.Int, certDER []byte, meta Metadata) error
+
+	// GetCertificate returns a stored certificate, or an error wrapping
+	// ErrNotFound.
 	GetCertificate(ctx context.Context, serial *big.Int) (*x509.Certificate, error)
+
+	// GetMetadata returns a stored certificate's metadata, or an error
+	// wrapping ErrNotFound.
+	GetMetadata(ctx context.Context, serial *big.Int) (*Metadata, error)
+
+	// CertificatesForDevice returns the serial numbers of every
+	// certificate indexed under (vendor, deviceSerial), oldest first.
+	CertificatesForDevice(ctx context.Context, vendor, deviceSerial string) ([]*big.Int, error)
+
+	// Revoke records serial as revoked. Revoking an already revoked
+	// serial keeps the original record and is not an error.
+	Revoke(ctx context.Context, serial *big.Int, rev Revocation) error
+
+	// Revocation returns the revocation record for serial, or nil if it
+	// has not been revoked.
+	Revocation(ctx context.Context, serial *big.Int) (*Revocation, error)
 }

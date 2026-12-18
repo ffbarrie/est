@@ -78,6 +78,7 @@ type vendorFixture struct {
 	acme     testCA // vendor "acme" factory CA
 	other    testCA // vendor "other" factory CA
 	storeDir string
+	store    *store.FileStore // nil when a fake store was injected
 }
 
 // newVendorTestServer starts a server whose operator CA is op, with two
@@ -85,11 +86,22 @@ type vendorFixture struct {
 // "other" (registered serial OT-1).
 func newVendorTestServer(t *testing.T, withRegistry bool) vendorFixture {
 	t.Helper()
+	return newVendorTestServerWithStore(t, withRegistry, nil)
+}
+
+// newVendorTestServerWithStore is newVendorTestServer with st in place of
+// a FileStore (nil means a FileStore in f.storeDir).
+func newVendorTestServerWithStore(t *testing.T, withRegistry bool, st store.Store) vendorFixture {
+	t.Helper()
 	f := vendorFixture{op: newTestCA(t), acme: newTestCA(t), other: newTestCA(t), storeDir: t.TempDir()}
 
-	st, err := store.NewFileStore(f.storeDir)
-	if err != nil {
-		t.Fatalf("NewFileStore: %v", err)
+	var err error
+	if st == nil {
+		f.store, err = store.NewFileStore(f.storeDir)
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		st = f.store
 	}
 	srv := NewServer(ca.NewLocalCA(f.op.cert, f.op.key, ca.RandomSerialSource{}, time.Hour), st, nil)
 
@@ -230,7 +242,7 @@ func TestBootstrap_Rejections(t *testing.T) {
 func TestBootstrap_OperationalCertUnaffectedByVendors(t *testing.T) {
 	f := newVendorTestServer(t, true)
 	cert, key := f.op.issueLeaf(t, "existing-client.example.test")
-	csr, _ := deviceCSR(t, "device02.example.test", "")
+	csr, _ := deviceCSR(t, "existing-client.example.test", "")
 	if status, _ := f.post(t, "simpleenroll", cert, key, csr); status != http.StatusOK {
 		t.Errorf("operational simpleenroll status = %d, want 200", status)
 	}

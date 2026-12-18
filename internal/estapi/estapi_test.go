@@ -222,7 +222,7 @@ func TestHandleSimpleEnroll_IssuesCertificate(t *testing.T) {
 	client := clientFor(t, ts, leafCert, leafKey)
 
 	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
-		newBase64Reader(csrDER(t, "device02.example.test", []string{"device02.example.test"})))
+		newBase64Reader(csrDER(t, "existing-client.example.test", nil)))
 	if err != nil {
 		t.Fatalf("POST /simpleenroll: %v", err)
 	}
@@ -241,8 +241,29 @@ func TestHandleSimpleEnroll_IssuesCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode pkcs7: %v", err)
 	}
-	if len(certs) != 1 || certs[0].Subject.CommonName != "device02.example.test" {
+	if len(certs) != 1 || certs[0].Subject.CommonName != "existing-client.example.test" {
 		t.Fatalf("issued cert = %v", certs)
+	}
+}
+
+// TestHandleSimpleEnroll_OtherIdentityRejected: an operational client
+// certificate only entitles its holder to certificates for its own
+// identity, on /simpleenroll as on /simplereenroll — holding one is not a
+// licence to enroll arbitrary other devices.
+func TestHandleSimpleEnroll_OtherIdentityRejected(t *testing.T) {
+	tc := newTestCA(t)
+	ts := newTestServer(t, tc, nil)
+	leafCert, leafKey := tc.issueLeaf(t, "slot-0001.casino.test")
+	client := clientFor(t, ts, leafCert, leafKey)
+
+	resp, err := client.Post(ts.URL+"/.well-known/est/simpleenroll", contentTypePKCS10,
+		newBase64Reader(csrDER(t, "slot-9999.casino.test", []string{"slot-9999.casino.test"})))
+	if err != nil {
+		t.Fatalf("POST /simpleenroll: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
 	}
 }
 

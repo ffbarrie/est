@@ -4,6 +4,7 @@ package estapi
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/devices"
@@ -31,6 +32,10 @@ type Server struct {
 	// factory certificate may bootstrap-enroll. Required whenever Vendors
 	// is set.
 	Devices devices.Registry
+
+	// deviceLocks serializes bootstrap enrollments per device (key:
+	// vendor + NUL + device serial). Zero value is ready to use.
+	deviceLocks sync.Map
 }
 
 // NewServer constructs a Server. csrAttrsDER is the pre-encoded /csrattrs

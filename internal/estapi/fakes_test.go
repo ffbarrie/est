@@ -40,8 +40,10 @@ func (f *fakeCABackend) IssueCertificate(ctx context.Context, csr *x509.Certific
 // fakeStore is a store.Store test double that can be made to fail on
 // Put*, to cover handler error branches the real FileStore rarely hits.
 type fakeStore struct {
-	putCSRErr  error
-	putCertErr error
+	putCSRErr      error
+	putCertErr     error
+	getCertErr     error // returned by GetCertificate instead of ErrNotFound
+	deviceCertsErr error
 }
 
 func (f *fakeStore) PutCSR(ctx context.Context, serial *big.Int, csrDER []byte, meta store.Metadata) error {
@@ -53,7 +55,26 @@ func (f *fakeStore) PutCertificate(ctx context.Context, serial *big.Int, certDER
 }
 
 func (f *fakeStore) GetCertificate(ctx context.Context, serial *big.Int) (*x509.Certificate, error) {
-	return nil, errors.New("fakeStore: not implemented")
+	if f.getCertErr != nil {
+		return nil, f.getCertErr
+	}
+	return nil, store.ErrNotFound
+}
+
+func (f *fakeStore) GetMetadata(ctx context.Context, serial *big.Int) (*store.Metadata, error) {
+	return nil, store.ErrNotFound
+}
+
+func (f *fakeStore) CertificatesForDevice(ctx context.Context, vendor, deviceSerial string) ([]*big.Int, error) {
+	return nil, f.deviceCertsErr
+}
+
+func (f *fakeStore) Revoke(ctx context.Context, serial *big.Int, rev store.Revocation) error {
+	return errors.New("fakeStore: Revoke not implemented")
+}
+
+func (f *fakeStore) Revocation(ctx context.Context, serial *big.Int) (*store.Revocation, error) {
+	return nil, nil
 }
 
 // newTestServerWithBackends is newTestServer's counterpart for tests that
