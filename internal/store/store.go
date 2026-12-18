@@ -20,6 +20,14 @@ type Metadata struct {
 
 	RemoteAddr string
 	ReceivedAt time.Time
+
+	// The fields below are set only for a bootstrap enrollment
+	// authenticated with a vendor's factory certificate: which vendor,
+	// and that vendor's metadata record for the device.
+	Vendor           string            `json:",omitempty"`
+	DeviceSerial     string            `json:",omitempty"`
+	DeviceModel      string            `json:",omitempty"`
+	DeviceAttributes map[string]string `json:",omitempty"`
 }
 
 // Store persists CSRs and issued certificates, keyed by certificate serial

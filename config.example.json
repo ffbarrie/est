@@ -11,6 +11,15 @@
   "store_dir": "/var/lib/estd",
   "cert_validity": "8760h",
 
+  "vendors": [
+    {
+      "id": "acme",
+      "name": "Acme Gaming",
+      "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+      "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+    }
+  ],
+
   "csr_attrs": {
     "challenge_password": false,
     "key_algorithm": {

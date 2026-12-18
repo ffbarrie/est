@@ -83,7 +83,13 @@ func run(configPath string) error {
 		return err
 	}
 
-	tlsConfig, err := estapi.BuildTLSConfig(cfg.ServerCertFile, cfg.ServerKeyFile, cfg.ClientCAFiles)
+	// Vendor trust anchors join the operational ones in the single TLS
+	// ClientCAs pool; srv.Vendors then scopes them to bootstrap enrollment.
+	clientCAFiles := append([]string{}, cfg.ClientCAFiles...)
+	for _, v := range cfg.Vendors {
+		clientCAFiles = append(clientCAFiles, v.TrustAnchorFiles...)
+	}
+	tlsConfig, err := estapi.BuildTLSConfig(cfg.ServerCertFile, cfg.ServerKeyFile, clientCAFiles)
 	if err != nil {
 		return err
 	}
@@ -94,6 +100,12 @@ func run(configPath string) error {
 	}
 
 	srv := estapi.NewServer(caBackend, fileStore, csrAttrsDER)
+	if len(cfg.Vendors) > 0 {
+		srv.Vendors, srv.Devices, err = loadVendors(cfg)
+		if err != nil {
+			return err
+		}
+	}
 
 	httpServer := &http.Server{
 		Addr:      cfg.ListenAddr,

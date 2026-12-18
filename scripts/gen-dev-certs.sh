@@ -42,6 +42,45 @@ openssl x509 -req -in "$OUT_DIR/client.csr" \
   -out "$OUT_DIR/client.crt" -days 365 2>/dev/null
 rm -f "$OUT_DIR/client.csr"
 
+# A simulated device manufacturer ("Acme Gaming") with its own factory-
+# certificate (IDevID) CA, independent of the operator's CA above, plus:
+#   devices/AG-000123.{key,crt}  factory cert for a device Acme has registered
+#   devices/AG-999999.{key,crt}  factory cert for a genuine Acme device that
+#                                was NOT shipped to this operator
+#   vendors/acme-devices.json    Acme's device metadata (the second channel)
+# The device serial number is in the subject serialNumber attribute
+# (OID 2.5.4.5), where IEEE 802.1AR places it.
+mkdir -p "$OUT_DIR/vendors" "$OUT_DIR/devices"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout "$OUT_DIR/vendors/acme-idevid-ca.key" -out "$OUT_DIR/vendors/acme-idevid-ca.crt" \
+  -days 3650 -subj "/O=Acme Gaming/CN=Acme Gaming IDevID CA" 2>/dev/null
+for serial in AG-000123 AG-999999; do
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$OUT_DIR/devices/$serial.key" -out "$OUT_DIR/devices/$serial.csr" \
+    -subj "/O=Acme Gaming/CN=Acme Gaming EGM/serialNumber=$serial" 2>/dev/null
+  openssl x509 -req -in "$OUT_DIR/devices/$serial.csr" \
+    -CA "$OUT_DIR/vendors/acme-idevid-ca.crt" -CAkey "$OUT_DIR/vendors/acme-idevid-ca.key" -CAcreateserial \
+    -out "$OUT_DIR/devices/$serial.crt" -days 3650 \
+    -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth") 2>/dev/null
+  rm -f "$OUT_DIR/devices/$serial.csr"
+done
+cat > "$OUT_DIR/vendors/acme-devices.json" <<EOF
+{
+  "devices": [
+    {"serial_number": "AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
+  ]
+}
+EOF
+
+VENDORS_JSON='"vendors": [
+    {
+      "id": "acme",
+      "name": "Acme Gaming",
+      "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+      "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+    }
+  ]'
+
 cat > "$OUT_DIR/config.json" <<EOF
 {
   "listen_addr": "0.0.0.0:8443",
@@ -51,7 +90,8 @@ cat > "$OUT_DIR/config.json" <<EOF
   "ca_cert_file": "/etc/estd/ca.crt",
   "ca_key_file": "/etc/estd/ca.key",
   "store_dir": "/var/lib/estd",
-  "cert_validity": "8760h"
+  "cert_validity": "8760h",
+  $VENDORS_JSON
 }
 EOF
 
@@ -87,7 +127,8 @@ copy_extensions = copy
 x509_extensions = est_extensions
 
 [est_policy]
-commonName = supplied
+commonName   = supplied
+serialNumber = optional
 
 [est_extensions]
 basicConstraints = critical, CA:FALSE
@@ -107,7 +148,8 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
   "ca_backend": "openssl",
   "openssl_ca": {
     "config_file": "/etc/estd/openssl-ca/openssl.cnf"
-  }
+  },
+  $VENDORS_JSON
 }
 EOF
 

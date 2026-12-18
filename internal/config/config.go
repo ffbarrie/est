@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"time"
 )
+
+var vendorIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // Duration wraps time.Duration so it can be read from and written to JSON
 // as a string (e.g. "8760h") via encoding/json, without a third-party
@@ -67,6 +70,37 @@ type Config struct {
 	// CSRAttrs configures the GET /csrattrs response. Nil means the server
 	// has no CSR attribute requirements to advertise (responds 204).
 	CSRAttrs *CSRAttrsConfig `json:"csr_attrs,omitempty"`
+
+	// Vendors configures per-manufacturer trust pools for bootstrap
+	// enrollment with factory certificates (IDevIDs). Optional; with none
+	// configured, only certificates chaining to client_ca_files are
+	// accepted, exactly as before.
+	Vendors []VendorConfig `json:"vendors,omitempty"`
+}
+
+// VendorConfig is one device manufacturer whose factory certificates may
+// be used for initial enrollment (/simpleenroll), subject to that
+// vendor's device metadata.
+type VendorConfig struct {
+	// ID is a short, stable identifier ("igt", "aristocrat"): lowercase
+	// letters, digits and hyphens. It is recorded with every certificate
+	// issued to the vendor's devices.
+	ID string `json:"id"`
+
+	// Name is a human-readable name, for logs and documentation only.
+	Name string `json:"name,omitempty"`
+
+	// TrustAnchorFiles are PEM bundles of the CA certificate(s) that issue
+	// this vendor's factory certificates. Trust in them is scoped: a
+	// certificate chaining to one may only be used for initial
+	// enrollment, never for /simplereenroll.
+	TrustAnchorFiles []string `json:"trust_anchor_files"`
+
+	// DeviceMetadataFile is the JSON file through which this vendor
+	// delivers metadata for the devices it ships (see internal/devices
+	// for the format). A device may bootstrap only if its serial number
+	// appears here. Reloaded automatically when it changes.
+	DeviceMetadataFile string `json:"device_metadata_file"`
 }
 
 // EJBCACAConfig configures the EJBCA-backed CABackend (internal/ca/ejbca).
@@ -268,6 +302,25 @@ func (c *Config) Validate() error {
 		if e.ServerCAFile != "" {
 			files = append(files, e.ServerCAFile)
 		}
+	}
+
+	vendorIDs := make(map[string]bool, len(c.Vendors))
+	for i, v := range c.Vendors {
+		if !vendorIDPattern.MatchString(v.ID) {
+			return fmt.Errorf("config: vendors[%d].id %q must be lowercase letters, digits and hyphens, starting with a letter or digit", i, v.ID)
+		}
+		if vendorIDs[v.ID] {
+			return fmt.Errorf("config: duplicate vendor id %q", v.ID)
+		}
+		vendorIDs[v.ID] = true
+		if len(v.TrustAnchorFiles) == 0 {
+			return fmt.Errorf("config: vendors[%q].trust_anchor_files must contain at least one CA bundle", v.ID)
+		}
+		if v.DeviceMetadataFile == "" {
+			return fmt.Errorf("config: vendors[%q].device_metadata_file is required", v.ID)
+		}
+		files = append(files, v.TrustAnchorFiles...)
+		files = append(files, v.DeviceMetadataFile)
 	}
 
 	for _, f := range files {

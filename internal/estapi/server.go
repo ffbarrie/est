@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/ffbarrie/est/internal/ca"
+	"github.com/ffbarrie/est/internal/devices"
 	"github.com/ffbarrie/est/internal/store"
 )
 
@@ -19,6 +20,17 @@ type Server struct {
 	// server-wide — see internal/csrattrs). Nil/empty means no CSR
 	// attribute requirements are configured; the handler responds 204.
 	CSRAttrsDER []byte
+
+	// Vendors classifies client certificates as factory certificates
+	// (IDevIDs) of a configured vendor, or as operational ones. Nil means
+	// no vendors are configured: every verified client certificate is
+	// operational, the pre-vendor behavior.
+	Vendors *VendorAnchors
+
+	// Devices holds vendor-supplied device metadata, consulted before a
+	// factory certificate may bootstrap-enroll. Required whenever Vendors
+	// is set.
+	Devices devices.Registry
 }
 
 // NewServer constructs a Server. csrAttrsDER is the pre-encoded /csrattrs
