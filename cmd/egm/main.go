@@ -20,6 +20,11 @@
 // Bootstrap enrollment (RFC 7030 §4.2.1), with the factory identity:
 //
 //	egm enroll -dir <machine> [-server <url>]
+//
+// Lifecycle:
+//
+//	egm reenroll  -dir <machine> [-server <url>]   renewal (RFC 7030 §4.2.2), rekeying
+//	egm ram-clear -dir <machine> [-yes]            back to factory state
 package main
 
 import (
@@ -49,6 +54,8 @@ Commands:
   factory-install  install the factory certificate chain issued by the factory CA
   cacerts          on the casino floor: fetch /cacerts, confirm the operator CA fingerprint, store it
   enroll           bootstrap-enroll with the factory identity: get the operator certificate
+  reenroll         renew the operator certificate (new key), authenticating with the current one
+  ram-clear        simulate a RAM clear: erase all operator state, keep the factory identity
   status           show the machine's identities
 
 Run "egm <command> -h" for a command's flags.
@@ -68,6 +75,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runCACerts(args[1:], stdin, stdout, stderr)
 	case "enroll":
 		return runEnroll(args[1:], stdout, stderr)
+	case "reenroll":
+		return runReenroll(args[1:], stdout, stderr)
+	case "ram-clear":
+		return runRAMClear(args[1:], stdin, stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
@@ -295,5 +306,69 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  issued by:   %s\n", cert.Issuer)
 	fmt.Fprintf(stdout, "  valid until: %s\n", cert.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
 	fmt.Fprintf(stdout, "Operator TLS identity: --cert %s --key %s\n", m.OperatorChainPath(), m.OperatorKeyPath())
+	return 0
+}
+
+func runReenroll(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reenroll", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "machine directory (required)")
+	server := fs.String("server", "", "EST server base URL (default: the one used at commissioning)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" {
+		fmt.Fprintln(stderr, "egm reenroll: -dir is required")
+		fs.Usage()
+		return 2
+	}
+	m := egm.Open(*dir)
+	old, renewed, err := m.Reenroll(context.Background(), *server)
+	if err != nil {
+		fmt.Fprintln(stderr, "egm reenroll:", err)
+		var pending *egm.PendingError
+		if errors.As(err, &pending) {
+			return 3
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "Renewed: %s (new key)\n", renewed.Subject)
+	fmt.Fprintf(stdout, "  previous certificate: serial %s, valid until %s\n", old.SerialNumber.Text(16), old.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+	fmt.Fprintf(stdout, "  new certificate:      serial %s, valid until %s\n", renewed.SerialNumber.Text(16), renewed.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+	return 0
+}
+
+func runRAMClear(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("ram-clear", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "machine directory (required)")
+	yes := fs.Bool("yes", false, "don't ask for confirmation")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" {
+		fmt.Fprintln(stderr, "egm ram-clear: -dir is required")
+		fs.Usage()
+		return 2
+	}
+	m := egm.Open(*dir)
+	serial, err := m.Serial()
+	if err != nil {
+		fmt.Fprintf(stderr, "egm ram-clear: %s is not a machine: %v\n", *dir, err)
+		return 1
+	}
+	if !*yes {
+		fmt.Fprintf(stdout, "RAM clear %s: erases the operator trust anchor, EST server and operator certificate and key.\nThe factory identity is kept. Type yes to continue: ", serial)
+		answer, _ := bufio.NewReader(stdin).ReadString('\n')
+		if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
+			fmt.Fprintln(stderr, "egm ram-clear: cancelled; nothing erased")
+			return 1
+		}
+	}
+	if err := m.RAMClear(); err != nil {
+		fmt.Fprintln(stderr, "egm ram-clear:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "RAM cleared %s: back to factory state. Re-commission with egm cacerts, then egm enroll.\n", serial)
 	return 0
 }

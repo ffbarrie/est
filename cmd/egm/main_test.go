@@ -65,5 +65,12 @@ func TestFactoryFloor(t *testing.T) {
 	step("status shows no operator identity", []string{"status", "-dir", machine}, 0, "none (run egm enroll)")
 	step("enroll missing dir", []string{"enroll"}, 2, "")
 	step("enroll before commissioning", []string{"enroll", "-dir", machine}, 1, "")
+	step("reenroll missing dir", []string{"reenroll"}, 2, "")
+	step("reenroll before enrolling", []string{"reenroll", "-dir", machine}, 1, "")
+	step("ram-clear missing dir", []string{"ram-clear"}, 2, "")
+	step("ram-clear not a machine", []string{"ram-clear", "-dir", work, "-yes"}, 1, "")
+	step("ram-clear declined", []string{"ram-clear", "-dir", machine}, 1, "")
+	step("ram-clear", []string{"ram-clear", "-dir", machine, "-yes"}, 0, "back to factory state")
+	step("factory identity survives", []string{"status", "-dir", machine}, 0, "9999-12-31")
 	step("status missing dir flag", []string{"status"}, 2, "")
 }
