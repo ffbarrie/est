@@ -123,3 +123,24 @@ func TestSanSet_OrderAndDuplicateSensitivity(t *testing.T) {
 		t.Error("sanSet treated a duplicated entry as equivalent to a single occurrence")
 	}
 }
+
+func TestIdentitiesMatch_SubjectSerialNumber(t *testing.T) {
+	peer := &x509.Certificate{Subject: pkix.Name{CommonName: "egm", SerialNumber: "AG-000123"}}
+	cases := []struct {
+		name   string
+		serial string
+		want   bool
+	}{
+		{"same serial", "AG-000123", true},
+		{"different serial", "AG-000999", false},
+		{"serial dropped", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			csr := &x509.CertificateRequest{Subject: pkix.Name{CommonName: "egm", SerialNumber: tc.serial}}
+			if got := identitiesMatch(peer, csr); got != tc.want {
+				t.Errorf("identitiesMatch = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

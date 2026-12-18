@@ -53,6 +53,11 @@ commonName             = supplied
 organizationName       = optional
 organizationalUnitName = optional
 countryName            = optional
+# Keeps a device serial number (subject serialNumber, OID 2.5.4.5) in the
+# issued certificate. Vendor bootstrap enrollment requires the CSR to carry
+# it, and /simplereenroll compares it, so a policy that dropped it would
+# break re-enrollment of devices enrolled with a factory certificate.
+serialNumber           = optional
 
 [est_extensions]
 # These three lines are the server-controlled guarantee described above —

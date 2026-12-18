@@ -38,6 +38,7 @@ internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see 
 internal/pkcs7/         degenerate PKCS#7 SignedData encode/decode (cryptobyte)
 internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
+internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/config/        JSON config loading + validation
 ```
@@ -95,8 +96,19 @@ internal/config/        JSON config loading + validation
   HTTP Basic/Digest fallback. `/cacerts` is reachable without a client cert
   (bootstrap use case); the TLS layer uses `tls.VerifyClientCertIfGiven` rather
   than `RequireAndVerifyClientCert` for this reason (see `internal/estapi/tls.go`).
+- **Vendor factory-certificate trust is scoped, not general** (`internal/estapi/vendors.go`).
+  All anchors share one TLS `ClientCAs` pool; after the handshake, the anchor the
+  verified chain ends at decides whether the client is operational or a vendor's
+  device. A vendor-anchored certificate may only `/simpleenroll`, and only if its
+  subject `serialNumber` is in that vendor's metadata (`internal/devices`) and the
+  CSR's subject `serialNumber` equals it; `/simplereenroll` rejects it. The vendor
+  of a device record is implicit in which vendor's metadata file it came from —
+  never read from the record. Anchors may not overlap between vendors or with
+  `client_ca_files` (startup error), and an ambiguous chain is rejected, not
+  guessed. `devices.Registry` is an extension seam like `Store`.
 - **`/simplereenroll` identity check is intentionally simple** (`internal/estapi/identity.go`):
-  exact CommonName match plus an identical SAN set between the CSR and the
+  exact CommonName match, exact subject serialNumber match (the device serial
+  bound at bootstrap), plus an identical SAN set between the CSR and the
   authenticated client certificate. Not a general policy engine — mismatches are
   rejected outright (403), not partially honored.
 - **Avoid third-party dependencies where the stdlib covers it.** The one exception is

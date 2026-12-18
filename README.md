@@ -14,6 +14,8 @@ REST API. See [CA backends](#ca-backends) below.
 - **Auth:** mutual TLS only, for every endpoint. `/cacerts` and `/csrattrs` accept an anonymous connection (no client
   certificate) per RFC 7030 — that's their bootstrap use case. `/simpleenroll` and `/simplereenroll` require a client
   certificate the server already trusts.
+- **Vendor bootstrap:** optional per-manufacturer trust pools for device factory certificates (IDevIDs), gated by
+  vendor-supplied device metadata. See [Vendor bootstrap](#vendor-bootstrap-factory-certificates) below.
 - **CA backend:** pluggable via `ca_backend` in config — `"local"` (`crypto/x509`-based, default), `"openssl"`
   (shells out to `openssl ca`), or `"ejbca"` (EJBCA's REST API). See [CA backends](#ca-backends) below; a fourth
   implementation would be just as easy to add behind the same `ca.CABackend` interface, with no HTTP-layer changes.
@@ -64,6 +66,7 @@ field reference below.
 | `store_dir` | yes | Directory where issued certificates and CSRs are persisted |
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
+| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
 
 ### CA backends
 
@@ -151,6 +154,74 @@ over HTTPS, nothing CA-related stored locally at all).
 
 `value_hex` fields throughout `csr_attrs` are raw, hex-encoded DER bytes — the server has no notion of what's inside
 an extension's value; it just places the bytes you give it.
+
+## Vendor bootstrap (factory certificates)
+
+Devices such as slot machines can arrive with a **factory certificate** (an IDevID, per IEEE 802.1AR) issued by
+their manufacturer's own CA, and use it to obtain an **operational certificate** from this server on first boot.
+Each manufacturer is configured as a vendor with its own trust pool and its own device-metadata file:
+
+```json
+"vendors": [
+  {
+    "id": "acme",
+    "name": "Acme Gaming",
+    "trust_anchor_files": ["/etc/estd/vendors/acme-idevid-ca.crt"],
+    "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+  }
+]
+```
+
+The metadata file is the **second channel**: how the vendor tells the operator which devices it has shipped. The
+manufacturer is implicit — a record's vendor is whichever vendor's file it came from, never a field inside it:
+
+```json
+{
+  "devices": [
+    {"serial_number": "AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
+  ]
+}
+```
+
+The factory certificate proves the device is genuine; the metadata proves it was shipped to this operator. A
+`/simpleenroll` authenticated with a vendor's factory certificate succeeds only if **all** of these hold:
+
+1. The factory certificate's subject has a `serialNumber` attribute (OID 2.5.4.5, where 802.1AR puts it).
+2. That serial number appears in **that vendor's** metadata file (exact, case-sensitive match).
+3. The CSR's subject `serialNumber` equals it — a device can only obtain a certificate in its own name.
+
+Rejections are `403` with a short reason, and are logged. Further rules:
+
+- **Factory certificates can't re-enroll.** `/simplereenroll` with one is `403`; devices renew with the operational
+  certificate they were issued, and `/simplereenroll` now also requires the subject `serialNumber` to stay the same.
+- **Trust pools don't overlap.** At startup, a vendor anchor that is also in `client_ca_files`, or shared by two
+  vendors, is a fatal error, so every verified chain maps to exactly one kind of trust.
+- **Metadata reloads live.** Each file is re-read when its modification time or size changes, so new shipments take
+  effect without a restart. If a changed file doesn't parse, the previous records stay in effect and the error is
+  logged. Replace the file atomically (write a temp file, then `mv`).
+- **What's recorded.** The stored `.json` metadata for each bootstrap-issued certificate includes `Vendor`,
+  `DeviceSerial`, `DeviceModel` and `DeviceAttributes`.
+- **Operational clients are unchanged.** Certificates chaining to `client_ca_files` behave exactly as without
+  vendors — including the known gap that any such certificate may `/simpleenroll` for any identity.
+- **openssl backend:** the CA policy must keep `serialNumber` (`serialNumber = optional` under the policy section, as
+  in [openssl-ca.example.cnf](openssl-ca.example.cnf)); otherwise issued certificates lose the device serial and
+  later re-enrollment fails the identity check.
+
+Not yet covered: the metadata channel itself is a trusted file — signing it (so a tampered file is detected) and
+revocation checking of factory certificates are open follow-ups.
+
+`scripts/gen-dev-certs.sh` generates a simulated vendor (`vendors/acme-idevid-ca.*`, `vendors/acme-devices.json`)
+and two factory certificates: `devices/AG-000123.*` (registered) and `devices/AG-999999.*` (genuine but not
+registered), wired into both generated configs. For example:
+
+```bash
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout op.key \
+  -subj "/CN=egm-ag-000123/serialNumber=AG-000123" -outform DER -out op.csr
+base64 op.csr | curl --cacert .devcerts/ca.crt \
+  --cert .devcerts/devices/AG-000123.crt --key .devcerts/devices/AG-000123.key \
+  -H 'Content-Type: application/pkcs10' --data-binary @- \
+  https://localhost:8443/.well-known/est/simpleenroll
+```
 
 ## Running via Docker
 

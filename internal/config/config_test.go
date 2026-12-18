@@ -404,3 +404,92 @@ func TestValidate_EJBCABackend_ServerCAFileMustExistIfSet(t *testing.T) {
 		t.Error("Validate: expected error for nonexistent ejbca_ca.server_ca_file, got nil")
 	}
 }
+
+func validLocalConfig(t *testing.T) (*Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	f := writeConfig(t, dir, "f.pem", "x")
+	return &Config{
+		ListenAddr:     ":8443",
+		ServerCertFile: f,
+		ServerKeyFile:  f,
+		ClientCAFiles:  []string{f},
+		CACertFile:     f,
+		CAKeyFile:      f,
+		StoreDir:       dir,
+		CertValidity:   Duration(time.Hour),
+	}, f
+}
+
+func TestLoad_Vendors(t *testing.T) {
+	c, err := Load(writeConfig(t, t.TempDir(), "config.json", `{
+		"listen_addr": ":8443",
+		"vendors": [
+			{"id": "acme", "name": "Acme Gaming",
+			 "trust_anchor_files": ["acme-idevid-ca.pem"],
+			 "device_metadata_file": "acme-devices.json"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(c.Vendors) != 1 {
+		t.Fatalf("Vendors = %+v", c.Vendors)
+	}
+	v := c.Vendors[0]
+	if v.ID != "acme" || v.Name != "Acme Gaming" || len(v.TrustAnchorFiles) != 1 || v.DeviceMetadataFile != "acme-devices.json" {
+		t.Errorf("vendor = %+v", v)
+	}
+}
+
+func TestValidate_Vendors_OK(t *testing.T) {
+	c, f := validLocalConfig(t)
+	c.Vendors = []VendorConfig{
+		{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+		{ID: "big-co-2", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+	}
+	if err := c.Validate(); err != nil {
+		t.Errorf("Validate: unexpected error: %v", err)
+	}
+}
+
+func TestValidate_Vendors_Errors(t *testing.T) {
+	cases := map[string]func(f string) []VendorConfig{
+		"empty id": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f}}
+		},
+		"uppercase id": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "Acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f}}
+		},
+		"leading hyphen": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "-acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f}}
+		},
+		"duplicate id": func(f string) []VendorConfig {
+			return []VendorConfig{
+				{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+				{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+			}
+		},
+		"no trust anchors": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "acme", DeviceMetadataFile: f}}
+		},
+		"no metadata file": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "acme", TrustAnchorFiles: []string{f}}}
+		},
+		"missing anchor file": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "acme", TrustAnchorFiles: []string{f + ".missing"}, DeviceMetadataFile: f}}
+		},
+		"missing metadata file": func(f string) []VendorConfig {
+			return []VendorConfig{{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f + ".missing"}}
+		},
+	}
+	for name, vendors := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, f := validLocalConfig(t)
+			c.Vendors = vendors(f)
+			if err := c.Validate(); err == nil {
+				t.Error("Validate: expected error, got nil")
+			}
+		})
+	}
+}
