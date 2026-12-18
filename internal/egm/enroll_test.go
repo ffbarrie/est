@@ -33,6 +33,8 @@ type fakeEST struct {
 	mu   sync.Mutex
 	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca"
 	hits int
+
+	reenrollPeers []*x509.Certificate // client certificates seen on /simplereenroll
 }
 
 func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
@@ -43,7 +45,7 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		w.Header().Set("Content-Type", pkcs7CT)
 		w.Write(b64(certsOnly(f.op.cert)))
 	})
-	mux.HandleFunc("/.well-known/est/simpleenroll", func(w http.ResponseWriter, r *http.Request) {
+	enroll := func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		mode := f.mode
 		f.hits++
@@ -68,9 +70,24 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 			http.Error(w, "bad CSR", http.StatusBadRequest)
 			return
 		}
-		if csr.Subject.SerialNumber != r.TLS.PeerCertificates[0].Subject.SerialNumber {
-			http.Error(w, "CSR serial does not match factory certificate", http.StatusForbidden)
+		peer := r.TLS.PeerCertificates[0]
+		if csr.Subject.SerialNumber != peer.Subject.SerialNumber {
+			http.Error(w, "CSR serial does not match client certificate", http.StatusForbidden)
 			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/simplereenroll") {
+			// Renewal: only an operator-issued certificate, same identity.
+			if peer.CheckSignatureFrom(f.op.cert) != nil {
+				http.Error(w, "re-enrollment requires an operator-issued certificate", http.StatusForbidden)
+				return
+			}
+			if csr.Subject.CommonName != peer.Subject.CommonName {
+				http.Error(w, "CSR identity does not match", http.StatusForbidden)
+				return
+			}
+			f.mu.Lock()
+			f.reenrollPeers = append(f.reenrollPeers, peer)
+			f.mu.Unlock()
 		}
 		switch mode {
 		case "refuse":
@@ -108,11 +125,14 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		cert, _ := x509.ParseCertificate(certDER)
 		w.Header().Set("Content-Type", pkcs7CT)
 		w.Write(b64(certsOnly(cert)))
-	})
+	}
+	mux.HandleFunc("/.well-known/est/simpleenroll", enroll)
+	mux.HandleFunc("/.well-known/est/simplereenroll", enroll)
 
 	ts := httptest.NewUnstartedServer(mux)
 	pool := x509.NewCertPool()
 	pool.AddCert(vendorRoot.cert)
+	pool.AddCert(f.op.cert)
 	ts.TLS = &tls.Config{
 		Certificates: []tls.Certificate{f.op.serverCert(t)},
 		ClientAuth:   tls.VerifyClientCertIfGiven,

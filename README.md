@@ -336,9 +336,28 @@ Once commissioned, the machine enrolls with its factory identity and gets its **
 - **Refusals are shown with the server's reason** (e.g. `HTTP 403: device is not registered with this operator`).
   A `202` + `Retry-After` (manual approval, not yet used by estd) is reported as pending and exits with code 3.
 
-The whole flow, from production line to casino floor, runs with no `curl`:
+### Renewal and RAM clear: `egm reenroll`, `egm ram-clear`
+
+```bash
+./egm reenroll  -dir ./machines/AG-000123    # renew (RFC 7030 §4.2.2 /simplereenroll), with a new key
+./egm ram-clear -dir ./machines/AG-000123    # back to factory state (asks for confirmation; -yes skips it)
+```
+
+- **`reenroll`** authenticates the server with the operator trust anchor and the machine with its *current operator
+  certificate* (never the factory one: estd refuses factory certificates on `/simplereenroll`). It requests the same
+  identity — subject and SANs copied from the current certificate, as estd's identity check requires — with a **new
+  key every time**. The new key waits in a pending secure element (`operator/ldevid.key.new`) until the renewed
+  certificate passes the same checks as at enrollment; then key and certificate replace the old ones. A failed renewal
+  never touches the current identity, and the retry reuses the pending key. estd doesn't revoke the previous
+  certificate on renewal — it stays valid until it expires, but the machine no longer has its key.
+- **`ram-clear`** erases everything in `operator/` — trust anchor, EST server URL, operator key and certificate — and
+  keeps `factory/` untouched, as a real RAM clear does. The machine must then be re-commissioned (`egm cacerts`) and
+  re-enrolled (`egm enroll`), which estd treats as a re-bootstrap (below). It refuses to run on a directory that isn't
+  a machine.
+
+The complete lifecycle, with no `curl`:
 `vendorca init` → `egm factory-csr` → `vendorca sign` → `egm factory-install` → `vendorca ship` → `egm cacerts`
-→ `egm enroll`.
+→ `egm enroll` → `egm reenroll` … → `egm ram-clear` → `egm cacerts` → `egm enroll`.
 
 ### RAM clears and re-bootstrap
 

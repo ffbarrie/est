@@ -33,7 +33,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
-cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, enroll, status) — not part of estd
+cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, enroll, reenroll, ram-clear, status) — not part of estd
 internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -154,6 +154,12 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   `GetClientCertificate`, uses a separate operator key (`operator/ldevid.key`, behind
   `SecureElement`, reused across failed attempts), and accepts the returned certificate
   only if it's for that key and serial and verifies to the anchor for client auth.
+  Renewal (`egm reenroll`) authenticates with the current operator identity, copies its
+  subject and SANs into the CSR, and always rekeys: the new key waits in
+  `operator/ldevid.key.new` (reused on retry) and replaces the live key and certificate
+  only after the response passes the same checks; a failed renewal leaves the current
+  identity untouched. `egm ram-clear` erases `operator/` only, never `factory/`, and
+  refuses directories without a factory serial.
 - **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
   own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
   `internal/devices`; the file format is the contract. Only issued serials ship, a serial
