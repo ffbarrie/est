@@ -1,0 +1,313 @@
+package egm
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeEST is a stand-in for the operator's EST server: TLS with a server
+// certificate from the operator CA, /cacerts serving that CA, and
+// /simpleenroll requiring a client certificate from the vendor root.
+type fakeEST struct {
+	url    string
+	op     testCA // operator CA
+	vendor testCA // vendor root the server trusts for bootstrap
+
+	mu   sync.Mutex
+	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca"
+	hits int
+}
+
+func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
+	t.Helper()
+	f := &fakeEST{op: newCA(t, nil), vendor: vendorRoot}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", pkcs7CT)
+		w.Write(b64(certsOnly(f.op.cert)))
+	})
+	mux.HandleFunc("/.well-known/est/simpleenroll", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		mode := f.mode
+		f.hits++
+		f.mu.Unlock()
+
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "client certificate required", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/pkcs10" {
+			http.Error(w, "bad content type", http.StatusUnsupportedMediaType)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(body)), ""))
+		if err != nil {
+			http.Error(w, "bad base64", http.StatusBadRequest)
+			return
+		}
+		csr, err := x509.ParseCertificateRequest(der)
+		if err != nil || csr.CheckSignature() != nil {
+			http.Error(w, "bad CSR", http.StatusBadRequest)
+			return
+		}
+		if csr.Subject.SerialNumber != r.TLS.PeerCertificates[0].Subject.SerialNumber {
+			http.Error(w, "CSR serial does not match factory certificate", http.StatusForbidden)
+			return
+		}
+		switch mode {
+		case "refuse":
+			http.Error(w, "device is not registered with this operator", http.StatusForbidden)
+			return
+		case "pending":
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+
+		pub, serial, issuer := csr.PublicKey, csr.Subject.SerialNumber, f.op
+		switch mode {
+		case "wrong-key":
+			other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			pub = other.Public()
+		case "wrong-serial":
+			serial = "SOMEONE-ELSE"
+		case "foreign-ca":
+			issuer = newCA(t, nil)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: csr.Subject.CommonName, SerialNumber: serial},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		certDER, err := x509.CreateCertificate(rand.Reader, tmpl, issuer.cert, pub, issuer.key)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		cert, _ := x509.ParseCertificate(certDER)
+		w.Header().Set("Content-Type", pkcs7CT)
+		w.Write(b64(certsOnly(cert)))
+	})
+
+	ts := httptest.NewUnstartedServer(mux)
+	pool := x509.NewCertPool()
+	pool.AddCert(vendorRoot.cert)
+	ts.TLS = &tls.Config{
+		Certificates: []tls.Certificate{f.op.serverCert(t)},
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    pool,
+	}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	f.url = ts.URL
+	return f
+}
+
+func (f *fakeEST) setMode(m string) { f.mu.Lock(); f.mode = m; f.mu.Unlock() }
+
+// factoryMachine creates a machine with a factory identity from a
+// two-tier vendor PKI (root -> issuing -> machine).
+func factoryMachine(t *testing.T, vendorRoot testCA, serial string) *Machine {
+	t.Helper()
+	issuing := newCA(t, &vendorRoot)
+	m := Open(filepath.Join(t.TempDir(), serial))
+	csrPEM, err := m.FactoryCSR(serial)
+	if err != nil {
+		t.Fatalf("FactoryCSR: %v", err)
+	}
+	if err := m.InstallFactoryCert(issuing.signCSR(t, csrPEM, leafOpts{serial: serial}), vendorRoot.cert); err != nil {
+		t.Fatalf("InstallFactoryCert: %v", err)
+	}
+	return m
+}
+
+func commission(t *testing.T, m *Machine, est *fakeEST) {
+	t.Helper()
+	cc, err := FetchCACertsProvisional(context.Background(), est.url)
+	if err != nil {
+		t.Fatalf("FetchCACertsProvisional: %v", err)
+	}
+	if err := m.InstallOperatorTrust(cc, Fingerprint(est.op.cert)); err != nil {
+		t.Fatalf("InstallOperatorTrust: %v", err)
+	}
+}
+
+func TestBootstrapEnroll(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := factoryMachine(t, vendor, "AG-000123")
+	commission(t, m, est)
+
+	if u, err := m.OperatorServerURL(); err != nil || u != est.url {
+		t.Fatalf("remembered server URL = %q, %v; want %q", u, err, est.url)
+	}
+
+	cert, err := m.BootstrapEnroll(context.Background(), "")
+	if err != nil {
+		t.Fatalf("BootstrapEnroll: %v", err)
+	}
+	if cert.Subject.SerialNumber != "AG-000123" || cert.Subject.CommonName != "AG-000123" {
+		t.Errorf("subject = %q", cert.Subject)
+	}
+	if err := cert.CheckSignatureFrom(est.op.cert); err != nil {
+		t.Errorf("not issued by the operator CA: %v", err)
+	}
+
+	stored, err := m.OperatorCertificate()
+	if err != nil || stored == nil || !stored.Equal(cert) {
+		t.Fatalf("OperatorCertificate = %v, %v", stored, err)
+	}
+	opSE, err := OpenFileSecureElement(m.OperatorKeyPath())
+	if err != nil {
+		t.Fatalf("open operator key: %v", err)
+	}
+	if !cert.PublicKey.(*ecdsa.PublicKey).Equal(opSE.Public()) {
+		t.Error("operator cert is not for the operator key")
+	}
+	factorySE, _ := m.SecureElement()
+	if opSE.Public().(*ecdsa.PublicKey).Equal(factorySE.Public()) {
+		t.Error("operator key must be a new key, not the factory key")
+	}
+	if _, err := os.Stat(m.OperatorChainPath()); err != nil {
+		t.Errorf("chain not stored: %v", err)
+	}
+	// The stored identity loads as a TLS client credential.
+	if _, err := tls.LoadX509KeyPair(m.OperatorChainPath(), m.OperatorKeyPath()); err != nil {
+		t.Errorf("operator chain + key don't load as a TLS key pair: %v", err)
+	}
+
+	if _, err := m.BootstrapEnroll(context.Background(), ""); !errors.Is(err, ErrAlreadyEnrolled) {
+		t.Errorf("second enroll err = %v, want ErrAlreadyEnrolled", err)
+	}
+}
+
+func TestBootstrapEnroll_Preconditions(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+
+	m := factoryMachine(t, vendor, "AG-1")
+	if _, err := m.BootstrapEnroll(context.Background(), est.url); !errors.Is(err, ErrNotCommissioned) {
+		t.Errorf("uncommissioned err = %v, want ErrNotCommissioned", err)
+	}
+
+	bare := Open(t.TempDir())
+	if _, err := bare.FactoryCSR("AG-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bare.BootstrapEnroll(context.Background(), est.url); !errors.Is(err, ErrNoFactoryIdentity) {
+		t.Errorf("no factory cert err = %v, want ErrNoFactoryIdentity", err)
+	}
+	if est.hits != 0 {
+		t.Errorf("server contacted %d times despite unmet preconditions", est.hits)
+	}
+}
+
+func TestBootstrapEnroll_RefusedThenRetried(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := factoryMachine(t, vendor, "AG-1")
+	commission(t, m, est)
+
+	est.setMode("refuse")
+	_, err := m.BootstrapEnroll(context.Background(), "")
+	var ee *EnrollError
+	if !errors.As(err, &ee) || ee.Status != http.StatusForbidden || !strings.Contains(ee.Body, "not registered") {
+		t.Fatalf("err = %v, want EnrollError 403", err)
+	}
+	if c, _ := m.OperatorCertificate(); c != nil {
+		t.Fatal("certificate stored after refusal")
+	}
+	keyBefore, _ := os.ReadFile(m.OperatorKeyPath())
+
+	// The vendor ships the machine; the retry reuses the operator key.
+	est.setMode("")
+	if _, err := m.BootstrapEnroll(context.Background(), ""); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	keyAfter, _ := os.ReadFile(m.OperatorKeyPath())
+	if string(keyBefore) != string(keyAfter) {
+		t.Error("operator key replaced on retry")
+	}
+}
+
+func TestBootstrapEnroll_Pending(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := factoryMachine(t, vendor, "AG-1")
+	commission(t, m, est)
+	est.setMode("pending")
+
+	_, err := m.BootstrapEnroll(context.Background(), "")
+	var pe *PendingError
+	if !errors.As(err, &pe) || pe.RetryAfter != 120*time.Second {
+		t.Fatalf("err = %v, want PendingError(120s)", err)
+	}
+}
+
+func TestBootstrapEnroll_BadResponses(t *testing.T) {
+	for _, mode := range []string{"wrong-key", "wrong-serial", "foreign-ca"} {
+		t.Run(mode, func(t *testing.T) {
+			vendor := newCA(t, nil)
+			est := newFakeEST(t, vendor)
+			m := factoryMachine(t, vendor, "AG-1")
+			commission(t, m, est)
+			est.setMode(mode)
+			if _, err := m.BootstrapEnroll(context.Background(), ""); !errors.Is(err, ErrBadEnrollResponse) {
+				t.Errorf("err = %v, want ErrBadEnrollResponse", err)
+			}
+			if c, _ := m.OperatorCertificate(); c != nil {
+				t.Error("unacceptable certificate was stored")
+			}
+		})
+	}
+}
+
+func TestBootstrapEnroll_ImpostorServer(t *testing.T) {
+	vendor := newCA(t, nil)
+	real := newFakeEST(t, vendor)
+	impostor := newFakeEST(t, vendor) // different operator CA
+	m := factoryMachine(t, vendor, "AG-1")
+	commission(t, m, real)
+
+	// Pointed at a server whose certificate doesn't chain to the
+	// commissioned anchor, the machine refuses at the TLS layer — the
+	// factory identity is never presented to it.
+	_, err := m.BootstrapEnroll(context.Background(), impostor.url)
+	if err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Errorf("err = %v, want TLS trust failure", err)
+	}
+	if impostor.hits != 0 {
+		t.Errorf("impostor reached %d times", impostor.hits)
+	}
+}
+
+func TestBootstrapEnroll_BadURL(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := factoryMachine(t, vendor, "AG-1")
+	commission(t, m, est)
+	if _, err := m.BootstrapEnroll(context.Background(), "http://plain.example"); err == nil {
+		t.Error("http URL: expected error")
+	}
+}

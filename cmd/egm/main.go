@@ -16,6 +16,10 @@
 //
 // Without -fingerprint, the fingerprint is shown and the technician is
 // asked to compare it with the operator's published value.
+//
+// Bootstrap enrollment (RFC 7030 §4.2.1), with the factory identity:
+//
+//	egm enroll -dir <machine> [-server <url>]
 package main
 
 import (
@@ -44,6 +48,7 @@ Commands:
   factory-csr      generate the factory key in the secure element and a CSR for the factory CA
   factory-install  install the factory certificate chain issued by the factory CA
   cacerts          on the casino floor: fetch /cacerts, confirm the operator CA fingerprint, store it
+  enroll           bootstrap-enroll with the factory identity: get the operator certificate
   status           show the machine's identities
 
 Run "egm <command> -h" for a command's flags.
@@ -61,6 +66,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runFactoryInstall(args[1:], stdout, stderr)
 	case "cacerts":
 		return runCACerts(args[1:], stdin, stdout, stderr)
+	case "enroll":
+		return runEnroll(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
@@ -184,7 +191,18 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  operator trust:    %s\n", anchor.Subject)
 		fmt.Fprintf(stdout, "    SHA-256:         %s\n", egm.Fingerprint(anchor))
 	}
-	fmt.Fprintln(stdout, "  operator identity: none (EST enrollment not implemented yet)")
+	opCert, err := m.OperatorCertificate()
+	switch {
+	case err != nil:
+		fmt.Fprintln(stderr, "egm status:", err)
+		return 1
+	case opCert == nil:
+		fmt.Fprintln(stdout, "  operator identity: none (run egm enroll)")
+	default:
+		fmt.Fprintf(stdout, "  operator identity: %s\n", opCert.Subject)
+		fmt.Fprintf(stdout, "    issued by:       %s\n", opCert.Issuer)
+		fmt.Fprintf(stdout, "    valid until:     %s\n", opCert.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+	}
 	return 0
 }
 
@@ -247,5 +265,35 @@ func runCACerts(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Commissioned: operator trust anchor stored in %s\n", filepath.Join(*dir, egm.OperatorDir, egm.OperatorTrustAnchorFile))
+	return 0
+}
+
+func runEnroll(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "machine directory (required)")
+	server := fs.String("server", "", "EST server base URL (default: the one used at commissioning)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" {
+		fmt.Fprintln(stderr, "egm enroll: -dir is required")
+		fs.Usage()
+		return 2
+	}
+	m := egm.Open(*dir)
+	cert, err := m.BootstrapEnroll(context.Background(), *server)
+	if err != nil {
+		fmt.Fprintln(stderr, "egm enroll:", err)
+		var pending *egm.PendingError
+		if errors.As(err, &pending) {
+			return 3 // not a failure: try again after the delay
+		}
+		return 1
+	}
+	fmt.Fprintf(stdout, "Enrolled: %s\n", cert.Subject)
+	fmt.Fprintf(stdout, "  issued by:   %s\n", cert.Issuer)
+	fmt.Fprintf(stdout, "  valid until: %s\n", cert.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+	fmt.Fprintf(stdout, "Operator TLS identity: --cert %s --key %s\n", m.OperatorChainPath(), m.OperatorKeyPath())
 	return 0
 }
