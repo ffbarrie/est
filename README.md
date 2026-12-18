@@ -314,6 +314,32 @@ CA as its trust anchor — RFC 7030's *bootstrap distribution of CA certificates
 - `/cacerts` must contain exactly one self-signed CA. Root key rollover (RFC 7030 §4.1.3) isn't supported yet.
 - `egm status` shows the operator trust anchor and its fingerprint.
 
+### Bootstrap enrollment: `egm enroll`
+
+Once commissioned, the machine enrolls with its factory identity and gets its **operator certificate** (an LDevID):
+
+```bash
+./egm enroll -dir ./machines/AG-000123        # uses the EST server URL remembered at commissioning
+./egm status -dir ./machines/AG-000123
+```
+
+- **The server is authenticated with the commissioned operator trust anchor**, for the host name or IP in the URL;
+  never provisionally, and never with system roots. A server that doesn't chain to the anchor is refused at the TLS
+  layer, before the machine presents anything.
+- **The machine authenticates with its factory chain**, the TLS signature made by the factory secure element.
+- A **new operator key** is generated in its own simulated secure element (`operator/ldevid.key`), separate from the
+  factory key. The CSR's subject is the serial number as both `serialNumber` and `CN`. If an attempt fails, the next one
+  reuses the same key.
+- The returned certificate is accepted only if it is for the operator key and the machine's serial, isn't a CA, and
+  verifies to the operator anchor for TLS client auth. It's stored as `operator/ldevid.crt` and `ldevid-chain.pem`;
+  enrolling again is refused (renewal is a separate step).
+- **Refusals are shown with the server's reason** (e.g. `HTTP 403: device is not registered with this operator`).
+  A `202` + `Retry-After` (manual approval, not yet used by estd) is reported as pending and exits with code 3.
+
+The whole flow, from production line to casino floor, runs with no `curl`:
+`vendorca init` → `egm factory-csr` → `vendorca sign` → `egm factory-install` → `vendorca ship` → `egm cacerts`
+→ `egm enroll`.
+
 ### RAM clears and re-bootstrap
 
 A RAM clear returns a slot machine to its factory state: its operational certificate, key and the operator's trust

@@ -62,5 +62,8 @@ func TestFactoryFloor(t *testing.T) {
 	step("factory-install", []string{"factory-install", "-dir", machine, "-chain", chainPath, "-root", vendorpki.RootCertPath(pki)}, 0, "SERIALNUMBER=AG-000123")
 	step("factory-install again", []string{"factory-install", "-dir", machine, "-chain", chainPath}, 1, "")
 	step("status", []string{"status", "-dir", machine}, 0, "9999-12-31")
+	step("status shows no operator identity", []string{"status", "-dir", machine}, 0, "none (run egm enroll)")
+	step("enroll missing dir", []string{"enroll"}, 2, "")
+	step("enroll before commissioning", []string{"enroll", "-dir", machine}, 1, "")
 	step("status missing dir flag", []string{"status"}, 2, "")
 }

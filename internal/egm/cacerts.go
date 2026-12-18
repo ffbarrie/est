@@ -22,6 +22,7 @@ import (
 const (
 	OperatorTrustAnchorFile = "trust-anchor.pem" // the operator CA the technician confirmed
 	OperatorCACertsFile     = "cacerts.pem"      // the full /cacerts response
+	OperatorServerFile      = "est-server"       // the EST server URL used at commissioning
 )
 
 // Errors from the bootstrap /cacerts step.
@@ -52,6 +53,10 @@ type CACerts struct {
 
 	// ServerHost is the host name (or IP) the machine connected to.
 	ServerHost string
+
+	// ServerURL is the EST server base URL the machine was commissioned
+	// against; it is remembered for enrollment.
+	ServerURL string
 }
 
 // Fingerprint returns the SHA-256 fingerprint of the candidate trust
@@ -177,7 +182,8 @@ func FetchCACertsProvisional(ctx context.Context, serverURL string) (*CACerts, e
 	}
 
 	host := u.Hostname()
-	return &CACerts{Certs: certs, Anchor: anchors[0], ServerChain: serverChain, ServerHost: host}, nil
+	return &CACerts{Certs: certs, Anchor: anchors[0], ServerChain: serverChain, ServerHost: host,
+		ServerURL: strings.TrimRight(serverURL, "/")}, nil
 }
 
 func isSelfSigned(c *x509.Certificate) bool {
@@ -228,6 +234,11 @@ func (m *Machine) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string)
 	if err := writeNew(filepath.Join(opDir, OperatorCACertsFile), chainPEMOf(cc.Certs), 0o644); err != nil {
 		return err
 	}
+	if cc.ServerURL != "" {
+		if err := writeNew(filepath.Join(opDir, OperatorServerFile), []byte(cc.ServerURL+"\n"), 0o644); err != nil {
+			return err
+		}
+	}
 	// Written last: its presence marks the machine as commissioned.
 	return writeNew(anchorPath, chainPEMOf([]*x509.Certificate{cc.Anchor}), 0o644)
 }
@@ -247,4 +258,17 @@ func (m *Machine) OperatorTrustAnchor() (*x509.Certificate, error) {
 		return nil, err
 	}
 	return chain[0], nil
+}
+
+// OperatorServerURL returns the EST server URL remembered at commissioning,
+// or "" if none was recorded.
+func (m *Machine) OperatorServerURL() (string, error) {
+	b, err := os.ReadFile(filepath.Join(m.Dir, OperatorDir, OperatorServerFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("egm: read EST server URL: %w", err)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
