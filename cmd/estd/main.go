@@ -6,11 +6,14 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/x509"
 	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,10 +23,15 @@ import (
 	"github.com/ffbarrie/est/internal/config"
 	"github.com/ffbarrie/est/internal/csrattrs"
 	"github.com/ffbarrie/est/internal/estapi"
+	"github.com/ffbarrie/est/internal/revocation"
 	"github.com/ffbarrie/est/internal/store"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "revoke" {
+		os.Exit(runRevoke(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	configPath := flag.String("config", "", "path to JSON config file")
 	flag.Parse()
 
@@ -48,6 +56,9 @@ func run(configPath string) error {
 	}
 
 	var caBackend ca.CABackend
+	var localCA *ca.LocalCA
+	var localCert *x509.Certificate
+	var localKey crypto.Signer
 	switch cfg.CABackend {
 	case "openssl":
 		caCert, err := opensslca.LoadCACertificate(cfg.CACertFile)
@@ -75,7 +86,9 @@ func run(configPath string) error {
 		if err != nil {
 			return err
 		}
-		caBackend = ca.NewLocalCA(caCert, caKey, ca.RandomSerialSource{}, time.Duration(cfg.CertValidity))
+		localCA = ca.NewLocalCA(caCert, caKey, ca.RandomSerialSource{}, time.Duration(cfg.CertValidity))
+		localCert, localKey = caCert, caKey
+		caBackend = localCA
 	}
 
 	fileStore, err := store.NewFileStore(cfg.StoreDir)
@@ -113,27 +126,60 @@ func run(configPath string) error {
 		TLSConfig: tlsConfig,
 	}
 
+	// Optional plain-HTTP listener publishing the CRL and OCSP responses
+	// (local backend only; enforced by cfg.Validate).
+	var revServer *http.Server
+	if r := cfg.Revocation; r != nil {
+		if err := revocation.CheckCA(localCert); err != nil {
+			return err
+		}
+		base := strings.TrimRight(r.BaseURL, "/")
+		localCA.CRLDistributionPoints = []string{base + "/crl"}
+		localCA.OCSPServers = []string{base + "/ocsp"}
+		svc := revocation.New(localCert, localKey, fileStore, revocation.Options{
+			CRLValidity:  time.Duration(r.CRLValidity),
+			OCSPValidity: time.Duration(r.OCSPValidity),
+		})
+		revServer = &http.Server{
+			Addr:              r.ListenAddr,
+			Handler:           svc.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		slog.Info("estd listening", "addr", cfg.ListenAddr)
 		errCh <- httpServer.ListenAndServeTLS("", "")
 	}()
+	if revServer != nil {
+		go func() {
+			slog.Info("revocation (CRL/OCSP) listening", "addr", revServer.Addr, "base_url", cfg.Revocation.BaseURL)
+			errCh <- revServer.ListenAndServe()
+		}()
+	}
 
+	var runErr error
 	select {
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
-			return err
+			runErr = err
 		}
 	case <-ctx.Done():
 		slog.Info("estd shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			return err
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, s := range []*http.Server{httpServer, revServer} {
+		if s == nil {
+			continue
+		}
+		if err := s.Shutdown(shutdownCtx); err != nil && runErr == nil {
+			runErr = err
 		}
 	}
-	return nil
+	return runErr
 }

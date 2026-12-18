@@ -493,3 +493,35 @@ func TestValidate_Vendors_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestValidate_Revocation(t *testing.T) {
+	ok := func() *RevocationConfig {
+		return &RevocationConfig{ListenAddr: ":8080", BaseURL: "http://est.casino.test:8080"}
+	}
+	c, _ := validLocalConfig(t)
+	c.Revocation = ok()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid revocation config: %v", err)
+	}
+
+	cases := map[string]func(c *Config){
+		"openssl backend":     func(c *Config) { c.CABackend = "openssl" },
+		"no listen addr":      func(c *Config) { c.Revocation.ListenAddr = "" },
+		"same listen addr":    func(c *Config) { c.Revocation.ListenAddr = c.ListenAddr },
+		"no base url":         func(c *Config) { c.Revocation.BaseURL = "" },
+		"ftp base url":        func(c *Config) { c.Revocation.BaseURL = "ftp://x" },
+		"base url with path":  func(c *Config) { c.Revocation.BaseURL = "http://x/pki" },
+		"base url with query": func(c *Config) { c.Revocation.BaseURL = "http://x?a=b" },
+		"negative validity":   func(c *Config) { c.Revocation.CRLValidity = Duration(-time.Hour) },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, _ := validLocalConfig(t)
+			c.Revocation = ok()
+			mutate(c)
+			if err := c.Validate(); err == nil {
+				t.Error("expected error, got nil")
+			}
+		})
+	}
+}

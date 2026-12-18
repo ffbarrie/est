@@ -4,7 +4,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -76,6 +78,33 @@ type Config struct {
 	// configured, only certificates chaining to client_ca_files are
 	// accepted, exactly as before.
 	Vendors []VendorConfig `json:"vendors,omitempty"`
+
+	// Revocation enables publishing revocations as a CRL and an OCSP
+	// responder on a separate plain-HTTP listener, and puts their URLs in
+	// every issued certificate. Optional; currently "local" backend only.
+	Revocation *RevocationConfig `json:"revocation,omitempty"`
+}
+
+// RevocationConfig configures CRL and OCSP publishing (internal/revocation).
+type RevocationConfig struct {
+	// ListenAddr is the plain-HTTP listen address, e.g. ":8080". Plain
+	// HTTP is conventional for CRLs and OCSP: the responses are signed,
+	// and checking revocation must not itself depend on TLS to the CA.
+	ListenAddr string `json:"listen_addr"`
+
+	// BaseURL is how relying parties reach that listener, e.g.
+	// "http://est.casino.example:8080". Issued certificates carry
+	// <BaseURL>/crl (CRL Distribution Points) and <BaseURL>/ocsp
+	// (Authority Information Access, OCSP).
+	BaseURL string `json:"base_url"`
+
+	// CRLValidity is the gap between a CRL's thisUpdate and nextUpdate.
+	// Default 24h.
+	CRLValidity Duration `json:"crl_validity,omitempty"`
+
+	// OCSPValidity is the gap between an OCSP response's thisUpdate and
+	// nextUpdate. Default 1h.
+	OCSPValidity Duration `json:"ocsp_validity,omitempty"`
 }
 
 // VendorConfig is one device manufacturer whose factory certificates may
@@ -301,6 +330,25 @@ func (c *Config) Validate() error {
 		files = append(files, e.ClientCertFile, e.ClientKeyFile)
 		if e.ServerCAFile != "" {
 			files = append(files, e.ServerCAFile)
+		}
+	}
+
+	if r := c.Revocation; r != nil {
+		if c.CABackend != "local" {
+			return fmt.Errorf("config: revocation publishing is currently supported only with ca_backend \"local\", not %q", c.CABackend)
+		}
+		if r.ListenAddr == "" {
+			return errors.New("config: revocation.listen_addr is required")
+		}
+		if r.ListenAddr == c.ListenAddr {
+			return errors.New("config: revocation.listen_addr must differ from listen_addr (it is a separate plain-HTTP listener)")
+		}
+		u, err := url.Parse(r.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+			return fmt.Errorf("config: revocation.base_url must be http(s)://host[:port], got %q", r.BaseURL)
+		}
+		if time.Duration(r.CRLValidity) < 0 || time.Duration(r.OCSPValidity) < 0 {
+			return errors.New("config: revocation validities must not be negative")
 		}
 	}
 

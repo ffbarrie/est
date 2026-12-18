@@ -226,3 +226,38 @@ func TestFileStore_Revocation(t *testing.T) {
 		t.Errorf("revocation = %+v, want the first record kept", rev)
 	}
 }
+
+func TestFileStore_ListRevocations(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	if got, err := fs.ListRevocations(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty store: %v, %v", got, err)
+	}
+	for _, n := range []int64{0x10, 0xabcdef} {
+		if err := fs.Revoke(ctx, big.NewInt(n), Revocation{Reason: "superseded", ReasonCode: ReasonSuperseded}); err != nil {
+			t.Fatalf("Revoke: %v", err)
+		}
+	}
+	// Strays in the directory are ignored.
+	if err := os.WriteFile(filepath.Join(dir, "revoked", ".tmp-x.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "revoked", "notes.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fs.ListRevocations(ctx)
+	if err != nil {
+		t.Fatalf("ListRevocations: %v", err)
+	}
+	seen := map[int64]int{}
+	for _, r := range got {
+		seen[r.Serial.Int64()] = r.ReasonCode
+	}
+	if len(got) != 2 || seen[0x10] != ReasonSuperseded || seen[0xabcdef] != ReasonSuperseded {
+		t.Errorf("ListRevocations = %+v", got)
+	}
+}

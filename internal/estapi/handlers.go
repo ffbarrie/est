@@ -226,16 +226,15 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		return
 	}
 
-	// TODO(future work): a revocation recorded here must also produce a
-	// CRL entry and/or OCSP response (via the CA backend or an estd-run
-	// CRL/OCSP service) so relying parties other than estd, such as G2S
-	// hosts, reject the superseded certificate too. See README "Future work".
+	// With the local CA and a "revocation" config, internal/revocation
+	// publishes these records as CRL entries and OCSP "revoked" answers.
 	//
 	// Revoke only after the replacement is safely stored and indexed: if
 	// a revocation fails, the device's retry finds the new certificate in
 	// the index too and revokes it along with the stragglers.
 	for _, serial := range toRevoke {
-		rev := store.Revocation{RevokedAt: time.Now(), Reason: "superseded: device re-bootstrapped", SupersededBy: cert.SerialNumber.Text(16)}
+		rev := store.Revocation{RevokedAt: time.Now(), Reason: "superseded: device re-bootstrapped",
+			ReasonCode: store.ReasonSuperseded, SupersededBy: cert.SerialNumber.Text(16)}
 		if err := s.Store.Revoke(r.Context(), serial, rev); err != nil {
 			slog.Error("simpleenroll: revoke superseded certificate", "cert_serial", serial.Text(16), "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)

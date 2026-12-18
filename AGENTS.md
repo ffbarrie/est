@@ -42,6 +42,7 @@ internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
+internal/revocation/    CRL + OCSP responder over plain HTTP (local backend), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
 internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage, EST client side
@@ -117,10 +118,18 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   `SupersededCertificates`, a WARN log), and revokes every earlier unrevoked one *after*
   the new certificate is stored; bootstraps of one device are serialized
   (`Server.lockDevice`). Revoked certificates are refused on both enroll endpoints, but
-  only for certificates estd issued (DER compared, not just serial). Nothing is pushed to
-  the CA backend or published as a CRL yet — don't describe it as such. Planned
-  (README "Future work"): every revocation should also create a CRL/OCSP entry so
-  other relying parties see it.
+  only for certificates estd issued (DER compared, not just serial). With the `local`
+  backend and a `revocation` config, `internal/revocation` publishes these records as a
+  CRL and OCSP responses (signed directly by the CA key) on a separate plain-HTTP
+  listener, and the local CA puts CDP/AIA-OCSP URLs in every certificate; estd refuses to
+  start if the CA lacks `cRLSign`. The `openssl` and `ejbca` backends don't publish yet
+  (config validation rejects `revocation` for them) — don't describe them as publishing.
+  Operators revoke with `estd revoke` (`cmd/estd/revoke.go`, by `-serial` or
+  `-device vendor/serial`), which writes the same store records — a running estd picks
+  them up with no restart. Revocations are permanent (no `certificateHold`). Revoking
+  a device doesn't stop a new bootstrap while it's in vendor metadata; decommissioning
+  also needs `vendorca unship` (the command warns). No `CABackend` revocation hook yet:
+  it comes with the openssl backend's revocation support (issue #5).
 - **Enrollment identity check is intentionally simple** (`internal/estapi/identity.go`),
   and applies to operational clients on **both** `/simpleenroll` and `/simplereenroll`:
   exact CommonName match, exact subject serialNumber match (the device serial
@@ -168,12 +177,14 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.
-- **Avoid third-party dependencies where the stdlib covers it.** The one exception is
-  `golang.org/x/crypto/cryptobyte` (used in `internal/pkcs7` and `internal/csrattrs`
+- **Avoid third-party dependencies where the stdlib covers it.** There are two narrow
+  exceptions, both packages of the Go-team module `golang.org/x/crypto` already in
+  `go.mod`: `cryptobyte` (used in `internal/pkcs7`, `internal/csrattrs` and `internal/egm`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length
-  arithmetic) — Go-team-maintained infrastructure purpose-built for exactly this,
-  and what `crypto/x509` itself uses internally. This is a narrow, deliberate
-  exception, not a general relaxation of the no-dependencies stance. If a task
+  arithmetic — what `crypto/x509` itself uses internally), and `ocsp` (used only in
+  `internal/revocation`: OCSP request parsing and signed responses, which the stdlib
+  lacks; approved explicitly). These are deliberate exceptions, not a general
+  relaxation of the no-dependencies stance. If a task
   seems to need a different third-party dependency, flag it rather than adding it
   silently.
 - **`/fullcmc` and `/serverkeygen` are out of scope for v1** — not routed, 404 by

@@ -1,0 +1,338 @@
+package revocation
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ocsp"
+
+	"github.com/ffbarrie/est/internal/store"
+)
+
+type testCA struct {
+	cert *x509.Certificate
+	key  crypto.Signer
+}
+
+func newCA(t *testing.T, cn string) testCA {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true, IsCA: true, SubjectKeyId: []byte{1, 2, 3, 4},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := x509.ParseCertificate(der)
+	return testCA{cert: c, key: key}
+}
+
+func (ca testCA) issue(t *testing.T, serial int64) *x509.Certificate {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "egm"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := x509.ParseCertificate(der)
+	return c
+}
+
+type fixture struct {
+	ca                     testCA
+	st                     *store.FileStore
+	svc                    *Service
+	good, revoked, unknown *x509.Certificate
+	revokedAt              time.Time
+}
+
+// newFixture: three certificates from the CA — one stored and good, one
+// stored and revoked as superseded, one never stored (issued outside estd).
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{ca: newCA(t, "Operator CA")}
+	var err error
+	if f.st, err = store.NewFileStore(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f.good, f.revoked, f.unknown = f.ca.issue(t, 100), f.ca.issue(t, 200), f.ca.issue(t, 300)
+	for _, c := range []*x509.Certificate{f.good, f.revoked} {
+		if err := f.st.PutCertificate(ctx, c.SerialNumber, c.Raw, store.Metadata{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.revokedAt = time.Now().Add(-time.Minute).Truncate(time.Second)
+	if err := f.st.Revoke(ctx, f.revoked.SerialNumber, store.Revocation{
+		RevokedAt: f.revokedAt, Reason: "superseded: device re-bootstrapped", ReasonCode: store.ReasonSuperseded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.svc = New(f.ca.cert, f.ca.key, f.st, Options{CRLValidity: 24 * time.Hour, OCSPValidity: time.Hour})
+	return f
+}
+
+func parseCRL(t *testing.T, der []byte, ca *x509.Certificate) *x509.RevocationList {
+	t.Helper()
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil {
+		t.Fatalf("parse CRL: %v", err)
+	}
+	if err := crl.CheckSignatureFrom(ca); err != nil {
+		t.Fatalf("CRL signature: %v", err)
+	}
+	return crl
+}
+
+func TestCRL(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	clock := time.Now()
+	f.svc.now = func() time.Time { return clock }
+
+	der, next, err := f.svc.CRL(ctx)
+	if err != nil {
+		t.Fatalf("CRL: %v", err)
+	}
+	crl := parseCRL(t, der, f.ca.cert)
+	if len(crl.RevokedCertificateEntries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(crl.RevokedCertificateEntries))
+	}
+	e := crl.RevokedCertificateEntries[0]
+	if e.SerialNumber.Cmp(f.revoked.SerialNumber) != 0 || e.ReasonCode != store.ReasonSuperseded || !e.RevocationTime.Equal(f.revokedAt) {
+		t.Errorf("entry = serial %v reason %d time %v", e.SerialNumber, e.ReasonCode, e.RevocationTime)
+	}
+	if !crl.NextUpdate.Equal(next) || crl.NextUpdate.Sub(crl.ThisUpdate) != 24*time.Hour {
+		t.Errorf("thisUpdate %v nextUpdate %v", crl.ThisUpdate, crl.NextUpdate)
+	}
+	first := crl.Number
+
+	// Unchanged revocations: the cached CRL is served as-is.
+	clock = clock.Add(time.Hour)
+	again, _, _ := f.svc.CRL(ctx)
+	if !bytes.Equal(again, der) {
+		t.Error("CRL rebuilt although nothing changed")
+	}
+
+	// A new revocation: a new CRL with a larger number, built immediately.
+	if err := f.st.Revoke(ctx, f.good.SerialNumber, store.Revocation{RevokedAt: clock, Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	der2, _, _ := f.svc.CRL(ctx)
+	crl2 := parseCRL(t, der2, f.ca.cert)
+	if len(crl2.RevokedCertificateEntries) != 2 || crl2.Number.Cmp(first) <= 0 {
+		t.Errorf("after revoke: %d entries, number %v (previous %v)", len(crl2.RevokedCertificateEntries), crl2.Number, first)
+	}
+
+	// Half the validity passes: refreshed, larger number again — even
+	// within the same second (number = previous + 1).
+	clock = clock.Add(13 * time.Hour)
+	der3, _, _ := f.svc.CRL(ctx)
+	crl3 := parseCRL(t, der3, f.ca.cert)
+	if crl3.Number.Cmp(crl2.Number) <= 0 || !crl3.ThisUpdate.After(crl2.ThisUpdate) {
+		t.Errorf("refresh: number %v (previous %v)", crl3.Number, crl2.Number)
+	}
+	f.svc.mu.Lock()
+	f.svc.crlThis = time.Time{} // force a rebuild at the same clock reading
+	f.svc.mu.Unlock()
+	der4, _, _ := f.svc.CRL(ctx)
+	if crl4 := parseCRL(t, der4, f.ca.cert); crl4.Number.Cmp(crl3.Number) <= 0 {
+		t.Errorf("same-second rebuild: number %v not > %v", crl4.Number, crl3.Number)
+	}
+}
+
+func TestCRL_Empty(t *testing.T) {
+	ca := newCA(t, "Operator CA")
+	st, _ := store.NewFileStore(t.TempDir())
+	der, _, err := New(ca.cert, ca.key, st, Options{}).CRL(context.Background())
+	if err != nil {
+		t.Fatalf("CRL: %v", err)
+	}
+	if crl := parseCRL(t, der, ca.cert); len(crl.RevokedCertificateEntries) != 0 || crl.NextUpdate.Sub(crl.ThisUpdate) != 24*time.Hour {
+		t.Errorf("empty CRL: %d entries, validity %v", len(crl.RevokedCertificateEntries), crl.NextUpdate.Sub(crl.ThisUpdate))
+	}
+}
+
+func ocspStatus(t *testing.T, f *fixture, cert *x509.Certificate) *ocsp.Response {
+	t.Helper()
+	req, err := ocsp.CreateRequest(cert, f.ca.cert, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := f.svc.OCSPResponse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("OCSPResponse: %v", err)
+	}
+	resp, err := ocsp.ParseResponseForCert(der, cert, f.ca.cert)
+	if err != nil {
+		t.Fatalf("parse OCSP response: %v", err)
+	}
+	return resp
+}
+
+func TestOCSP(t *testing.T) {
+	f := newFixture(t)
+
+	if r := ocspStatus(t, f, f.good); r.Status != ocsp.Good {
+		t.Errorf("good cert: status %d", r.Status)
+	} else if r.NextUpdate.Sub(r.ThisUpdate) != time.Hour {
+		t.Errorf("validity %v, want 1h", r.NextUpdate.Sub(r.ThisUpdate))
+	}
+	r := ocspStatus(t, f, f.revoked)
+	if r.Status != ocsp.Revoked || r.RevocationReason != ocsp.Superseded || !r.RevokedAt.Equal(f.revokedAt) {
+		t.Errorf("revoked cert: status %d reason %d at %v", r.Status, r.RevocationReason, r.RevokedAt)
+	}
+	if r := ocspStatus(t, f, f.unknown); r.Status != ocsp.Unknown {
+		t.Errorf("cert not issued through estd: status %d, want unknown", r.Status)
+	}
+
+	// SHA-256 CertIDs are recognized too.
+	req, _ := ocsp.CreateRequest(f.good, f.ca.cert, &ocsp.RequestOptions{Hash: crypto.SHA256})
+	der, _ := f.svc.OCSPResponse(context.Background(), req)
+	if resp, err := ocsp.ParseResponseForCert(der, f.good, f.ca.cert); err != nil || resp.Status != ocsp.Good {
+		t.Errorf("SHA-256 CertID: %v, %v", resp, err)
+	}
+
+	// Another CA's certificate: unauthorized, unsigned.
+	other := newCA(t, "Other CA")
+	foreign := other.issue(t, 100) // same serial as f.good, different issuer
+	req, _ = ocsp.CreateRequest(foreign, other.cert, nil)
+	der, _ = f.svc.OCSPResponse(context.Background(), req)
+	if !bytes.Equal(der, ocsp.UnauthorizedErrorResponse) {
+		t.Errorf("foreign issuer: got %x, want unauthorized", der)
+	}
+
+	der, _ = f.svc.OCSPResponse(context.Background(), []byte("garbage"))
+	if !bytes.Equal(der, ocsp.MalformedRequestErrorResponse) {
+		t.Errorf("garbage: got %x, want malformedRequest", der)
+	}
+}
+
+func TestHandler(t *testing.T) {
+	f := newFixture(t)
+	ts := httptest.NewServer(f.svc.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/crl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/pkix-crl" || resp.Header.Get("Cache-Control") == "" {
+		t.Errorf("GET /crl: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Cache-Control"))
+	}
+	parseCRL(t, body, f.ca.cert)
+
+	req, _ := ocsp.CreateRequest(f.revoked, f.ca.cert, nil)
+	check := func(name string, resp *http.Response, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.Header.Get("Content-Type") != "application/ocsp-response" {
+			t.Errorf("%s: Content-Type %q", name, resp.Header.Get("Content-Type"))
+		}
+		r, err := ocsp.ParseResponseForCert(body, f.revoked, f.ca.cert)
+		if err != nil || r.Status != ocsp.Revoked {
+			t.Errorf("%s: %v, %v", name, r, err)
+		}
+	}
+	postResp, postErr := http.Post(ts.URL+"/ocsp", "application/ocsp-request", bytes.NewReader(req))
+	check("POST", postResp, postErr)
+	b64 := base64.StdEncoding.EncodeToString(req)
+	getResp, getErr := http.Get(ts.URL + "/ocsp/" + url.PathEscape(b64))
+	check("GET escaped", getResp, getErr)
+
+	// A request whose base64 contains "//" must not be redirected.
+	var slashy []byte
+	for serial := int64(1); serial < 5000 && slashy == nil; serial++ {
+		cert := f.ca.issue(t, serial)
+		if r, _ := ocsp.CreateRequest(cert, f.ca.cert, nil); bytes.Contains([]byte(base64.StdEncoding.EncodeToString(r)), []byte("//")) {
+			slashy = r
+		}
+	}
+	if slashy != nil {
+		resp, err := http.Get(ts.URL + "/ocsp/" + base64.StdEncoding.EncodeToString(slashy))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if _, err := ocsp.ParseResponse(body, f.ca.cert); err != nil {
+			t.Errorf("GET with '//' in base64: %v", err)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		method, path, ct string
+		wantStatus       int
+		wantBody         []byte
+	}{
+		"POST wrong content type": {"POST", "/ocsp", "text/plain", 415, nil},
+		"GET bad base64":          {"GET", "/ocsp/%%%", "", 200, ocsp.MalformedRequestErrorResponse},
+		"GET not base64":          {"GET", "/ocsp/@@@@", "", 200, ocsp.MalformedRequestErrorResponse},
+		"PUT /crl":                {"PUT", "/crl", "", 405, nil},
+		"unknown path":            {"GET", "/other", "", 404, nil},
+	} {
+		r, _ := http.NewRequest(tc.method, ts.URL+tc.path, bytes.NewReader([]byte("x")))
+		if r == nil {
+			r, _ = http.NewRequest(tc.method, ts.URL, nil)
+			r.URL.RawPath, r.URL.Path = tc.path, tc.path
+		}
+		if tc.ct != "" {
+			r.Header.Set("Content-Type", tc.ct)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus || (tc.wantBody != nil && !bytes.Equal(body, tc.wantBody)) {
+			t.Errorf("%s: %d %x", name, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestCheckCA(t *testing.T) {
+	if err := CheckCA(newCA(t, "OK CA").cert); err != nil {
+		t.Errorf("CA with cRLSign: %v", err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "No CRL CA"},
+		NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	c, _ := x509.ParseCertificate(der)
+	if err := CheckCA(c); err == nil {
+		t.Error("CA without cRLSign: expected error")
+	}
+}

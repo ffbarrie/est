@@ -243,4 +243,35 @@ func (s *FileStore) Revocation(ctx context.Context, serial *big.Int) (*Revocatio
 	return &rev, nil
 }
 
+// ListRevocations implements Store, reading every record in
+// <dir>/revoked/.
+func (s *FileStore) ListRevocations(ctx context.Context) ([]RevokedCertificate, error) {
+	entries, err := os.ReadDir(filepath.Join(s.dir, "revoked"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list revocations: %w", err)
+	}
+	var out []RevokedCertificate
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		serial, ok := new(big.Int).SetString(strings.TrimSuffix(name, ".json"), 16)
+		if !ok {
+			continue // temp files and strays
+		}
+		rev, err := s.Revocation(ctx, serial)
+		if err != nil {
+			return nil, err
+		}
+		if rev != nil {
+			out = append(out, RevokedCertificate{Serial: serial, Revocation: *rev})
+		}
+	}
+	return out, nil
+}
+
 var _ Store = (*FileStore)(nil)

@@ -53,6 +53,10 @@ type Revocation struct {
 	RevokedAt time.Time
 	Reason    string
 
+	// ReasonCode is the RFC 5280 §5.3.1 CRLReason published in the CRL and
+	// in OCSP responses (0 = unspecified, 4 = superseded, ...).
+	ReasonCode int `json:",omitempty"`
+
 	// SupersededBy is the hex serial number of the certificate that
 	// replaced the revoked one, if any.
 	SupersededBy string `json:",omitempty"`
@@ -88,4 +92,21 @@ type Store interface {
 	// Revocation returns the revocation record for serial, or nil if it
 	// has not been revoked.
 	Revocation(ctx context.Context, serial *big.Int) (*Revocation, error)
+
+	// ListRevocations returns every revocation record, for publishing a
+	// CRL. Order is unspecified.
+	ListRevocations(ctx context.Context) ([]RevokedCertificate, error)
 }
+
+// RevokedCertificate pairs a revoked certificate's serial number with its
+// revocation record.
+type RevokedCertificate struct {
+	Serial *big.Int
+	Revocation
+}
+
+// CRL reason codes (RFC 5280 §5.3.1) used by this server.
+const (
+	ReasonUnspecified = 0
+	ReasonSuperseded  = 4
+)

@@ -22,9 +22,13 @@ echo "Generating dev certs in $OUT_DIR ..."
 
 # Root CA — signs both the server cert and the client cert, and doubles as
 # the issuing CA estd uses to sign certificates it enrolls.
+# keyCertSign + cRLSign: the CA signs certificates and, with "revocation"
+# configured, the CRL (estd refuses to start if cRLSign is missing).
 openssl req -x509 -newkey rsa:3072 -nodes \
   -keyout "$OUT_DIR/ca.key" -out "$OUT_DIR/ca.crt" \
-  -days 3650 -subj "/CN=estd Dev Root CA" 2>/dev/null
+  -days 3650 -subj "/CN=estd Dev Root CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign,digitalSignature" 2>/dev/null
 
 # Server TLS cert (SAN'd for localhost, since that's what dev clients connect to).
 openssl req -newkey rsa:2048 -nodes \
@@ -98,6 +102,10 @@ cat > "$OUT_DIR/config.json" <<EOF
   "ca_key_file": "/etc/estd/ca.key",
   "store_dir": "/var/lib/estd",
   "cert_validity": "8760h",
+  "revocation": {
+    "listen_addr": "0.0.0.0:8080",
+    "base_url": "http://localhost:8080"
+  },
   $VENDORS_JSON
 }
 EOF
@@ -160,9 +168,10 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
 }
 EOF
 
-echo "Done. Try it with Docker (default local, crypto/x509-based CA backend):"
+echo "Done. Try it with Docker (default local, crypto/x509-based CA backend; port 8080 serves"
+echo "the CRL and OCSP responder):"
 echo
-echo "  docker run --rm -p 8443:8443 \\"
+echo "  docker run --rm -p 8443:8443 -p 8080:8080 \\"
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop"
