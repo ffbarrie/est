@@ -63,8 +63,8 @@ func TestFileRegistry_Lookup(t *testing.T) {
 	if _, err := r.Lookup(context.Background(), "acme", "ag-000123"); !errors.Is(err, ErrUnknownDevice) {
 		t.Errorf("case-different lookup err = %v, want ErrUnknownDevice (exact match)", err)
 	}
-	if _, err := r.Lookup(context.Background(), "nobody", "AG-000123"); err == nil || errors.Is(err, ErrUnknownDevice) {
-		t.Errorf("unknown-vendor lookup err = %v, want a non-ErrUnknownDevice error", err)
+	if _, err := r.Lookup(context.Background(), "nobody", "AG-000123"); !errors.Is(err, ErrUnknownVendor) || errors.Is(err, ErrUnknownDevice) {
+		t.Errorf("unknown-vendor lookup err = %v, want ErrUnknownVendor", err)
 	}
 }
 

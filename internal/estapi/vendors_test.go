@@ -105,7 +105,10 @@ type vendorFixture struct {
 	acme     testCA // vendor "acme" factory CA
 	other    testCA // vendor "other" factory CA
 	storeDir string
-	store    *store.FileStore // nil when a fake store was injected
+	// The vendors' metadata files (with a registry); the registry
+	// re-reads a file when its size or modification time changes.
+	acmeMeta, otherMeta string
+	store               *store.FileStore // nil when a fake store was injected
 }
 
 // newVendorTestServer starts a server whose operator CA is op, with two
@@ -168,6 +171,7 @@ func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wr
 			t.Fatalf("NewFileRegistry: %v", err)
 		}
 		srv.Devices = reg
+		f.acmeMeta, f.otherMeta = acmeFile, otherFile
 	}
 
 	f.ts = httptest.NewUnstartedServer(srv.Handler())

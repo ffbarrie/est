@@ -1,6 +1,7 @@
 package egm
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -31,7 +33,7 @@ type fakeEST struct {
 	vendor testCA // vendor root the server trusts for bootstrap
 
 	mu   sync.Mutex
-	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca", "wrong-role", "wrong-cn", "cacerts-down"
+	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca", "wrong-role", "wrong-cn", "cacerts-down", "adds-dc"
 	hits int
 
 	extraCACerts []*x509.Certificate // served after op.cert from /cacerts (rollover)
@@ -108,6 +110,11 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 				http.Error(w, "CSR identity does not match", http.StatusForbidden)
 				return
 			}
+			if mode == "adds-dc" && !bytes.Equal(csr.RawSubject, peer.RawSubject) {
+				// Like estd, which compares every attribute.
+				http.Error(w, "CSR subject does not match", http.StatusForbidden)
+				return
+			}
 			f.mu.Lock()
 			f.reenrollPeers = append(f.reenrollPeers, peer)
 			f.mu.Unlock()
@@ -144,9 +151,15 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		case "wrong-cn":
 			cn = "TST_SOMEONE-ELSE"
 		}
+		subject := pkix.Name{CommonName: cn, OrganizationalUnit: ou, SerialNumber: serial}
+		if mode == "adds-dc" {
+			// The CA adds an element (GSA allows that) of a type pkix.Name
+			// has no field for: domainComponent.
+			subject.ExtraNames = []pkix.AttributeTypeAndValue{{Type: asn1.ObjectIdentifier{0, 9, 2342, 19200300, 100, 1, 25}, Value: "casino"}}
+		}
 		tmpl := &x509.Certificate{
 			SerialNumber: big.NewInt(time.Now().UnixNano()),
-			Subject:      pkix.Name{CommonName: cn, OrganizationalUnit: ou, SerialNumber: serial},
+			Subject:      subject,
 			NotBefore:    time.Now().Add(-time.Hour),
 			NotAfter:     time.Now().Add(24 * time.Hour),
 			KeyUsage:     x509.KeyUsageDigitalSignature,

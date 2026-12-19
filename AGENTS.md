@@ -151,6 +151,13 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   authenticated client certificate. Not a general policy engine — mismatches are
   rejected outright (403), not partially honored. An operational certificate is never
   a licence to enroll other identities; only vendor bootstrap issues a new identity.
+  A certificate linked to a device (store metadata Vendor/DeviceSerial) additionally
+  renews only while it is still the device's current registered identity
+  (`checkStillRegistered`: fresh registry lookup, then `checkBootstrapSubject`); an
+  unknown device or vendor (`devices.ErrUnknownDevice`/`ErrUnknownVendor`) is 403, and
+  a changed identity is 403 with "bootstrap again". Subjects are never re-encoded: the
+  local CA issues with `RawSubject` from the CSR, and `egm reenroll` sends the current
+  certificate's `RawSubject`.
 - **estd stays general; GSA is an opt-in identity profile.** Each vendor's
   `identity_profile` (`devices.ProfileGeneric` default, `devices.ProfileGSAG2S`) decides
   the identity bootstrap issues, via `devices.Device.Identity()`; `checkBootstrapSubject`
@@ -199,7 +206,7 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   OU=G2S_egm, serialNumber`, and accepts the returned certificate only if it's for that key,
   serial, EGM ID and exactly that OU and verifies to the anchor for client auth.
   Renewal (`egm reenroll`) authenticates with the current operator identity, copies its
-  subject and SANs into the CSR, and always rekeys: the new key waits in
+  subject (`RawSubject`) and SANs into the CSR, and always rekeys: the new key waits in
   `operator/ldevid.key.new` (reused on retry) and replaces the live key and certificate
   only after the response passes the same checks; a failed renewal leaves the current
   identity untouched. `egm ram-clear` erases `operator/` only, never `factory/`, and

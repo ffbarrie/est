@@ -233,6 +233,12 @@ Rejections are `403` with a short reason, and are logged. Further rules:
 
 - **Factory certificates can't re-enroll.** `/simplereenroll` with one is `403`; devices renew with the operational
   certificate they were issued, and `/simplereenroll` now also requires the subject `serialNumber` to stay the same.
+- **A device's certificate renews only while it is still its registered identity.** estd looks the device up again
+  on every renewal of a certificate it issued to a device. If the vendor's metadata no longer has the device (or the
+  vendor is gone), renewal is `403` "device is not registered". If the record now gives the device another identity
+  (a new `common_name` or `egm_id`, or the vendor moved to another identity profile), renewal is `403` and the device
+  must bootstrap again — a RAM clear — to be issued the new one; estd never carries an outdated identity forward.
+  Other record changes (model, attributes) are picked up by the next renewal.
 - **Trust pools don't overlap.** At startup, a vendor anchor that is also in `client_ca_files`, or shared by two
   vendors, is a fatal error, so every verified chain maps to exactly one kind of trust.
 - **Metadata reloads live.** Each file is re-read when its modification time or size changes, so new shipments take
@@ -384,7 +390,9 @@ Once commissioned, the machine enrolls with its factory identity and gets its **
 ### Identity profiles: generic and gsa-g2s
 
 estd itself isn't tied to any industry standard. Each vendor has an `identity_profile` that decides what identity its
-devices get at bootstrap; renewals then keep that identity exactly (every subject attribute and the SAN set).
+devices get at bootstrap; renewals then keep that identity exactly (every subject attribute and the SAN set), and
+only while it is still the device's registered identity. The local CA copies the subject byte for byte, so it never
+changes an identity either, even attributes Go's `pkix.Name` has no field for (emailAddress, domainComponent).
 
 | | `generic` (default) | `gsa-g2s` |
 |---|---|---|
@@ -429,7 +437,8 @@ devices get at bootstrap; renewals then keep that identity exactly (every subjec
 
 - **`reenroll`** authenticates the server with the operator trust anchor and the machine with its *current operator
   certificate* (never the factory one: estd refuses factory certificates on `/simplereenroll`). It requests the same
-  identity — subject and SANs copied from the current certificate, as estd's identity check requires — with a **new
+  identity — subject (byte for byte, including anything the CA added) and SANs copied from the current certificate,
+  as estd's identity check requires — with a **new
   key every time**. The new key waits in a pending secure element (`operator/ldevid.key.new`) until the renewed
   certificate passes the same checks as at enrollment; then key and certificate replace the old ones. A failed renewal
   never touches the current identity, and the retry reuses the pending key. estd doesn't revoke the previous

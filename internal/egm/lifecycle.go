@@ -122,8 +122,11 @@ func (m *Machine) reenroll(ctx context.Context, serverURL string) (old, renewed 
 		return nil, nil, err
 	}
 
+	// RawSubject: the renewal asks for exactly the current subject,
+	// including attributes pkix.Name has no field for (a CA may add some),
+	// which re-encoding old.Subject would drop.
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject:        old.Subject,
+		RawSubject:     old.RawSubject,
 		DNSNames:       old.DNSNames,
 		IPAddresses:    old.IPAddresses,
 		EmailAddresses: old.EmailAddresses,

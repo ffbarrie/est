@@ -142,10 +142,15 @@ func (s *Server) operationalEnroll(w http.ResponseWriter, r *http.Request, endpo
 
 	meta := requestMetadata(r, peer)
 	if issuedMeta != nil && issuedMeta.DeviceSerial != "" {
-		meta.Vendor = issuedMeta.Vendor
-		meta.DeviceSerial = issuedMeta.DeviceSerial
-		meta.DeviceModel = issuedMeta.DeviceModel
-		meta.DeviceAttributes = issuedMeta.DeviceAttributes
+		dev, status, msg := s.checkStillRegistered(r, endpoint, issuedMeta, csr)
+		if dev == nil {
+			http.Error(w, msg, status)
+			return
+		}
+		meta.Vendor = dev.Vendor
+		meta.DeviceSerial = dev.SerialNumber
+		meta.DeviceModel = dev.Model
+		meta.DeviceAttributes = dev.Attributes
 	}
 
 	cert, ok := s.issueAndStore(w, r, csr, meta)
@@ -153,6 +158,38 @@ func (s *Server) operationalEnroll(w http.ResponseWriter, r *http.Request, endpo
 		return
 	}
 	s.respondWithCert(w, cert)
+}
+
+// checkStillRegistered: a certificate issued to a device (at vendor
+// bootstrap, or renewed from one) renews only while the device is still
+// registered and the certificate is still exactly its registered identity.
+// If the vendor's metadata dropped the device, or changed its identity (a
+// new common_name, or the vendor moved to another identity profile), the
+// device must bootstrap again — a RAM clear — to be issued the new one;
+// estd never carries an outdated identity forward. It returns the current
+// record, or nil, an HTTP status and a client-facing message.
+func (s *Server) checkStillRegistered(r *http.Request, endpoint string, issued *store.Metadata, csr *x509.CertificateRequest) (*devices.Device, int, string) {
+	if s.Devices == nil {
+		slog.Warn(endpoint+": device certificate, but no device registry", "vendor", issued.Vendor, "device_serial", issued.DeviceSerial)
+		return nil, http.StatusForbidden, "device is not registered with this operator"
+	}
+	dev, err := s.Devices.Lookup(r.Context(), issued.Vendor, issued.DeviceSerial)
+	if errors.Is(err, devices.ErrUnknownDevice) || errors.Is(err, devices.ErrUnknownVendor) {
+		slog.Warn(endpoint+": device no longer registered", "vendor", issued.Vendor, "device_serial", issued.DeviceSerial)
+		return nil, http.StatusForbidden, "device is not registered with this operator"
+	}
+	if err != nil {
+		slog.Error(endpoint+": device registry error", "vendor", issued.Vendor, "err", err)
+		return nil, http.StatusInternalServerError, "internal error"
+	}
+	if csr.Subject.SerialNumber != dev.SerialNumber {
+		return nil, http.StatusForbidden, "CSR subject serialNumber does not match the device"
+	}
+	if err := checkBootstrapSubject(csr, dev); err != nil {
+		slog.Warn(endpoint+": device identity changed since issuance", "vendor", dev.Vendor, "device_serial", dev.SerialNumber, "err", err)
+		return nil, http.StatusForbidden, "this device's registered identity has changed; bootstrap again with the factory certificate (e.g. after a RAM clear) to be issued it: " + err.Error()
+	}
+	return dev, 0, ""
 }
 
 // issuedHere returns the stored metadata for peer if this server issued
