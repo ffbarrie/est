@@ -152,14 +152,27 @@ func FetchCACertsProvisional(ctx context.Context, serverURL string) (*CACerts, e
 		return nil, fmt.Errorf("egm: /cacerts Content-Type %q, want application/pkcs7-mime", ct)
 	}
 
-	// RFC 8951: the body is base64; line breaks (CRLF or LF) are allowed.
-	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(body)), ""))
+	certs, anchor, err := parseCACertsBody(body)
 	if err != nil {
-		return nil, fmt.Errorf("egm: base64-decode /cacerts: %w", err)
+		return nil, err
 	}
-	certs, err := decodeCertsOnly(der)
+	if len(serverChain) == 0 {
+		return nil, errors.New("egm: EST server presented no TLS certificate")
+	}
+
+	host := u.Hostname()
+	return &CACerts{Certs: certs, Anchor: anchor, ServerChain: serverChain, ServerHost: host,
+		ServerURL: strings.TrimRight(serverURL, "/")}, nil
+}
+
+// parseCACertsBody parses a /cacerts response body and picks the candidate
+// trust anchor. During commissioning the body comes from an
+// *unauthenticated* server, so it is fully attacker-controlled;
+// FuzzParseCACertsBody exercises this path.
+func parseCACertsBody(body []byte) ([]*x509.Certificate, *x509.Certificate, error) {
+	certs, err := parseCertsOnlyBody(body)
 	if err != nil {
-		return nil, fmt.Errorf("egm: /cacerts: %w", err)
+		return nil, nil, fmt.Errorf("egm: /cacerts: %w", err)
 	}
 
 	var anchors []*x509.Certificate
@@ -170,20 +183,24 @@ func FetchCACertsProvisional(ctx context.Context, serverURL string) (*CACerts, e
 	}
 	switch len(anchors) {
 	case 0:
-		return nil, errors.New("egm: /cacerts contains no self-signed CA certificate to use as a trust anchor")
+		return nil, nil, errors.New("egm: /cacerts contains no self-signed CA certificate to use as a trust anchor")
 	case 1:
 	default:
 		// RFC 7030 §4.1.3 root key rollover (OldWithNew/NewWithOld) would
 		// serve several; not supported yet.
-		return nil, fmt.Errorf("egm: /cacerts contains %d self-signed CA certificates; root rollover is not supported yet", len(anchors))
+		return nil, nil, fmt.Errorf("egm: /cacerts contains %d self-signed CA certificates; root rollover is not supported yet", len(anchors))
 	}
-	if len(serverChain) == 0 {
-		return nil, errors.New("egm: EST server presented no TLS certificate")
-	}
+	return certs, anchors[0], nil
+}
 
-	host := u.Hostname()
-	return &CACerts{Certs: certs, Anchor: anchors[0], ServerChain: serverChain, ServerHost: host,
-		ServerURL: strings.TrimRight(serverURL, "/")}, nil
+// parseCertsOnlyBody decodes an EST certs-only response body: base64 (RFC
+// 8951; line breaks allowed) wrapping a degenerate PKCS#7 SignedData.
+func parseCertsOnlyBody(body []byte) ([]*x509.Certificate, error) {
+	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(body)), ""))
+	if err != nil {
+		return nil, fmt.Errorf("base64-decode: %w", err)
+	}
+	return decodeCertsOnly(der)
 }
 
 func isSelfSigned(c *x509.Certificate) bool {

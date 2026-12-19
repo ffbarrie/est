@@ -274,11 +274,7 @@ func postEnroll(ctx context.Context, client *http.Client, serverURL, endpoint st
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/pkcs7-mime") {
 		return nil, fmt.Errorf("egm: /%s Content-Type %q, want application/pkcs7-mime", endpoint, ct)
 	}
-	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(string(respBody)), ""))
-	if err != nil {
-		return nil, fmt.Errorf("egm: base64-decode /%s response: %w", endpoint, err)
-	}
-	certs, err := decodeCertsOnly(der)
+	certs, err := parseCertsOnlyBody(respBody)
 	if err != nil {
 		return nil, fmt.Errorf("egm: /%s response: %w", endpoint, err)
 	}

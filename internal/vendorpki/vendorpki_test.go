@@ -34,7 +34,7 @@ func readCert(t *testing.T, path string) *x509.Certificate {
 	return c
 }
 
-func initPKI(t *testing.T) string {
+func initPKI(t testing.TB) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "acme-pki")
 	if err := Init(dir, "Acme Gaming"); err != nil {
@@ -95,7 +95,7 @@ func TestInit_RefusesToOverwrite(t *testing.T) {
 }
 
 // deviceCSR builds a device's PKCS#10 request for serial with key.
-func deviceCSR(t *testing.T, key crypto.Signer, subject pkix.Name) []byte {
+func deviceCSR(t testing.TB, key crypto.Signer, subject pkix.Name) []byte {
 	t.Helper()
 	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject}, key)
 	if err != nil {
@@ -104,7 +104,7 @@ func deviceCSR(t *testing.T, key crypto.Signer, subject pkix.Name) []byte {
 	return der
 }
 
-func newP256(t *testing.T) *ecdsa.PrivateKey {
+func newP256(t testing.TB) *ecdsa.PrivateKey {
 	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

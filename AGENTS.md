@@ -19,7 +19,14 @@ go test ./...                # run all unit tests
 go test ./... -race          # required for internal/store changes (concurrent writes)
 gofmt -l .                   # must report nothing before committing
 go vet ./...
+go test -run='^$' -fuzz='^FuzzX$' -fuzztime=20s ./internal/pkg   # one fuzz target per run
 ```
+
+Parsers of attacker-controlled input have fuzz targets in `fuzz_test.go` files (listed in the
+`fuzz` job of `.github/workflows/ci.yml`, which runs each for 20s on PRs). A new parser of
+network, vendor or device input gets one too, added to that matrix; keep the parsing in a pure
+function (bytes in, values out) so it can be fuzzed without HTTP or files. Assert properties
+(what may be accepted), not just "no panic". Commit failing inputs from `testdata/fuzz/`.
 
 There is no `Makefile` — the above are the actual commands, run directly.
 

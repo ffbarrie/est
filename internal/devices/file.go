@@ -134,21 +134,31 @@ func parseMetadataFile(vendorID, path string) (map[string]*Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("devices: read %s metadata: %w", vendorID, err)
 	}
+	devices, err := parseMetadata(vendorID, data)
+	if err != nil {
+		return nil, fmt.Errorf("devices: %s metadata %s: %w", vendorID, path, err)
+	}
+	return devices, nil
+}
+
+// parseMetadata parses one vendor's metadata file contents. Vendors are
+// only semi-trusted, so FuzzParseMetadata exercises this path.
+func parseMetadata(vendorID string, data []byte) (map[string]*Device, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var mf metadataFile
 	if err := dec.Decode(&mf); err != nil {
-		return nil, fmt.Errorf("devices: parse %s metadata %s: %w", vendorID, path, err)
+		return nil, fmt.Errorf("parse: %w", err)
 	}
 
 	devices := make(map[string]*Device, len(mf.Devices))
 	for i := range mf.Devices {
 		d := mf.Devices[i]
 		if d.SerialNumber == "" {
-			return nil, fmt.Errorf("devices: %s metadata %s: device #%d has no serial_number", vendorID, path, i+1)
+			return nil, fmt.Errorf("device #%d has no serial_number", i+1)
 		}
 		if _, dup := devices[d.SerialNumber]; dup {
-			return nil, fmt.Errorf("devices: %s metadata %s: duplicate serial_number %q", vendorID, path, d.SerialNumber)
+			return nil, fmt.Errorf("duplicate serial_number %q", d.SerialNumber)
 		}
 		d.Vendor = vendorID
 		devices[d.SerialNumber] = &d
