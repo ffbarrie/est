@@ -46,6 +46,7 @@ const (
 	FactoryDir       = "factory"
 	OperatorDir      = "operator"
 	SerialFile       = "serial"
+	EGMIDFile        = "egm-id"
 	FactoryKeyFile   = "idevid.key"
 	FactoryCSRFile   = "idevid.csr"
 	FactoryCertFile  = "idevid.crt"
@@ -65,7 +66,19 @@ var (
 	ErrBadChain    = errors.New("egm: certificate chain is invalid")
 )
 
-var serialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var (
+	serialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+	// G2S unique identifier (GSA G2S schema t_uniqueIdentifier32): the
+	// manufacturer's GSA prefix, '_', then 1-28 printable ASCII
+	// characters. A machine's own copy, independent of estd's.
+	egmIDPattern = regexp.MustCompile(`^[A-Z0-9]{3}_[ -~]{1,28}$`)
+)
+
+// RoleOU is the Organizational Unit of the G2S EGM role (GSA Network &
+// Security Specification v2.1, Table 2.2). A machine's operator
+// certificate carries it, and only it.
+const RoleOU = "G2S_egm"
 
 // Machine is a simulated EGM rooted at a directory.
 type Machine struct {
@@ -88,21 +101,36 @@ func (m *Machine) Serial() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// EGMID returns the machine's G2S EGM ID, programmed at the factory along
+// with its serial number.
+func (m *Machine) EGMID() (string, error) {
+	b, err := os.ReadFile(m.factoryPath(EGMIDFile))
+	if err != nil {
+		return "", fmt.Errorf("egm: read EGM ID (run factory-csr first?): %w", err)
+	}
+	// Strip the newline only: an EGM ID may legitimately contain spaces.
+	return strings.TrimSuffix(string(b), "\n"), nil
+}
+
 // SecureElement opens the machine's factory key store.
 func (m *Machine) SecureElement() (SecureElement, error) {
 	return OpenFileSecureElement(m.factoryPath(FactoryKeyFile))
 }
 
 // FactoryCSR is the production-line step on the machine: it generates the
-// factory key inside the secure element and writes a PKCS#10 request whose
-// subject carries only the serial number (subject serialNumber, OID
+// factory key inside the secure element, records the machine's serial
+// number and G2S EGM ID (both assigned by the line), and writes a PKCS#10
+// request whose subject carries only the serial number (subject serialNumber, OID
 // 2.5.4.5) — everything else in the factory certificate is the vendor's
 // to decide. It returns the request in PEM, also written to
 // factory/idevid.csr. It refuses (ErrExists) if the machine already has a
 // factory key.
-func (m *Machine) FactoryCSR(serial string) ([]byte, error) {
+func (m *Machine) FactoryCSR(serial, egmID string) ([]byte, error) {
 	if !serialPattern.MatchString(serial) {
 		return nil, fmt.Errorf("egm: invalid serial %q: use letters, digits, '.', '_' and '-' (max 64)", serial)
+	}
+	if !egmIDPattern.MatchString(egmID) {
+		return nil, fmt.Errorf("egm: invalid EGM ID %q: a G2S unique identifier (3 characters A-Z/0-9, '_', then 1-28 printable ASCII characters)", egmID)
 	}
 	if err := os.MkdirAll(filepath.Join(m.Dir, FactoryDir), 0o750); err != nil {
 		return nil, fmt.Errorf("egm: create factory storage: %w", err)
@@ -119,6 +147,9 @@ func (m *Machine) FactoryCSR(serial string) ([]byte, error) {
 		return nil, err
 	}
 	if err := writeNew(m.factoryPath(SerialFile), []byte(serial+"\n"), 0o644); err != nil {
+		return nil, err
+	}
+	if err := writeNew(m.factoryPath(EGMIDFile), []byte(egmID+"\n"), 0o644); err != nil {
 		return nil, err
 	}
 

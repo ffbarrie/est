@@ -37,7 +37,7 @@ func revokeFixture(t *testing.T) (configPath string, st *store.FileStore) {
 	writeSelfSignedCA(t, opCA, "Operator CA")
 	writeSelfSignedCA(t, acmeCA, "Acme Root")
 	meta := filepath.Join(dir, "acme-devices.json")
-	if err := os.WriteFile(meta, []byte(`{"devices": [{"serial_number": "AG-000123"}]}`), 0o600); err != nil {
+	if err := os.WriteFile(meta, []byte(`{"devices": [{"serial_number": "AG-000123", "egm_id": "ACM_000123"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	storeDir := filepath.Join(dir, "data")
@@ -45,7 +45,7 @@ func revokeFixture(t *testing.T) (configPath string, st *store.FileStore) {
 		"listen_addr": ":8443", "server_cert_file": dummy, "server_key_file": dummy,
 		"client_ca_files": []string{opCA}, "ca_cert_file": dummy, "ca_key_file": dummy,
 		"store_dir": storeDir, "cert_validity": "1h",
-		"vendors": []map[string]any{{"id": "acme", "trust_anchor_files": []string{acmeCA}, "device_metadata_file": meta}},
+		"vendors": []map[string]any{{"id": "acme", "identity_profile": "gsa-g2s", "gsa_manufacturer_id": "ACM", "trust_anchor_files": []string{acmeCA}, "device_metadata_file": meta}},
 	}
 	data, _ := json.Marshal(cfg)
 	configPath = filepath.Join(dir, "config.json")

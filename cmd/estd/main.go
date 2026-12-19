@@ -73,6 +73,9 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkGSAServerRole(cfg, tlsConfig); err != nil {
+		return err
+	}
 
 	csrAttrsDER, err := csrattrs.Encode(csrAttrsOptions(cfg.CSRAttrs))
 	if err != nil {
@@ -98,10 +101,17 @@ func run(configPath string) error {
 		}
 	}
 
+	// Timeouts keep slow or idle clients from holding connections on the
+	// port every machine enrolls through. Requests are small (a CSR is
+	// capped at 64 KiB) and answered at once.
 	httpServer := &http.Server{
-		Addr:      cfg.ListenAddr,
-		Handler:   srv.Handler(),
-		TLSConfig: tlsConfig,
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses

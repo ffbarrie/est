@@ -331,6 +331,9 @@ func (s *Server) authorizeBootstrap(r *http.Request, vendorID string, peer *x509
 	if csr.Subject.SerialNumber != serial {
 		return nil, http.StatusForbidden, "CSR subject serialNumber must match the factory certificate"
 	}
+	if err := checkBootstrapSubject(csr, dev); err != nil {
+		return nil, http.StatusForbidden, err.Error()
+	}
 	return dev, 0, ""
 }
 
@@ -348,6 +351,10 @@ func requestMetadata(r *http.Request, peer *x509.Certificate) store.Metadata {
 // issued certificate with meta. On failure it writes the error response
 // and returns false.
 func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509.CertificateRequest, meta store.Metadata) (*x509.Certificate, bool) {
+	if err := checkKeyPolicy(csr.PublicKey); err != nil {
+		http.Error(w, "CSR key: "+err.Error(), http.StatusBadRequest)
+		return nil, false
+	}
 	cert, err := s.CA.IssueCertificate(r.Context(), csr)
 	if err != nil {
 		if errors.Is(err, ca.ErrInvalidCSRSignature) {

@@ -3,8 +3,10 @@ package vendorpki
 import (
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
@@ -15,7 +17,7 @@ import (
 // and recorded inside <pki>/issued/ — never anywhere else.
 func FuzzSign(f *testing.F) {
 	pki := filepath.Join(f.TempDir(), "pki")
-	if err := Init(pki, "Acme Gaming"); err != nil {
+	if err := Init(pki, "Acme Gaming", "ACM"); err != nil {
 		f.Fatal(err)
 	}
 	key := newP256(f)
@@ -27,8 +29,10 @@ func FuzzSign(f *testing.F) {
 	f.Add([]byte("junk"), "AG-1")
 	f.Add([]byte{}, "")
 
+	var n atomic.Int64 // a fresh EGM ID per attempt, so only the serial and CSR decide
 	f.Fuzz(func(t *testing.T, csrDER []byte, serial string) {
-		chain, err := Sign(pki, csrDER, SignOptions{Serial: serial})
+		id := fmt.Sprintf("ACM_%d", n.Add(1))
+		chain, err := Sign(pki, csrDER, SignOptions{Serial: serial, EGMID: id})
 		if err != nil {
 			return
 		}

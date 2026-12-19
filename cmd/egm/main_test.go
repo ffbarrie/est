@@ -16,7 +16,7 @@ import (
 func TestFactoryFloor(t *testing.T) {
 	work := t.TempDir()
 	pki := filepath.Join(work, "pki")
-	if err := vendorpki.Init(pki, "Acme Gaming"); err != nil {
+	if err := vendorpki.Init(pki, "Acme Gaming", "ACM"); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	machine := filepath.Join(work, "AG-000123")
@@ -39,8 +39,8 @@ func TestFactoryFloor(t *testing.T) {
 	step("unknown", []string{"frob"}, 2, "")
 	step("status before anything", []string{"status", "-dir", machine}, 1, "")
 	step("csr missing serial", []string{"factory-csr", "-dir", machine}, 2, "")
-	step("factory-csr", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123", "-out", csrPath}, 0, csrPath)
-	step("factory-csr again", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123"}, 1, "")
+	step("factory-csr", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123", "-egm-id", "ACM_000123", "-out", csrPath}, 0, csrPath)
+	step("factory-csr again", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123", "-egm-id", "ACM_000123"}, 1, "")
 	step("status before install", []string{"status", "-dir", machine}, 0, "not yet installed")
 
 	// The factory CA signs the request.
@@ -49,7 +49,7 @@ func TestFactoryFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := pem.Decode(data)
-	chain, err := vendorpki.Sign(pki, b.Bytes, vendorpki.SignOptions{Serial: "AG-000123", CommonName: "Phoenix 27"})
+	chain, err := vendorpki.Sign(pki, b.Bytes, vendorpki.SignOptions{Serial: "AG-000123", CommonName: "Phoenix 27", EGMID: "ACM_000123"})
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}

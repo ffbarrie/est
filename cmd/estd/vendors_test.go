@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -48,14 +49,14 @@ func TestLoadVendors(t *testing.T) {
 	metadata := filepath.Join(dir, "acme.json")
 	writeSelfSignedCA(t, opCA, "Operator CA")
 	writeSelfSignedCA(t, acmeCA, "Acme IDevID CA")
-	if err := os.WriteFile(metadata, []byte(`{"devices": [{"serial_number": "AG-1"}]}`), 0o600); err != nil {
+	if err := os.WriteFile(metadata, []byte(`{"devices": [{"serial_number": "AG-1", "egm_id": "ACM_1"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := &config.Config{
 		ClientCAFiles: []string{opCA},
 		Vendors: []config.VendorConfig{
-			{ID: "acme", TrustAnchorFiles: []string{acmeCA}, DeviceMetadataFile: metadata},
+			{ID: "acme", IdentityProfile: "gsa-g2s", GSAManufacturerID: "ACM", TrustAnchorFiles: []string{acmeCA}, DeviceMetadataFile: metadata},
 		},
 	}
 	va, reg, err := loadVendors(cfg)
@@ -88,4 +89,25 @@ func TestLoadVendors(t *testing.T) {
 			t.Error("expected error, got nil")
 		}
 	})
+}
+
+// TestCheckGSAServerRole: estd's certificate may not carry a GSA role, but
+// only where GSA devices enroll; other deployments aren't held to GSA rules.
+func TestCheckGSAServerRole(t *testing.T) {
+	tlsWith := func(ou ...string) *tls.Config {
+		leaf := &x509.Certificate{Subject: pkix.Name{CommonName: "est.casino.test", OrganizationalUnit: ou}}
+		return &tls.Config{Certificates: []tls.Certificate{{Leaf: leaf}}}
+	}
+	generic := &config.Config{Vendors: []config.VendorConfig{{ID: "kiosks"}}}
+	gsa := &config.Config{Vendors: []config.VendorConfig{{ID: "kiosks"}, {ID: "acme", IdentityProfile: "gsa-g2s"}}}
+
+	if err := checkGSAServerRole(generic, tlsWith("G2S_host")); err != nil {
+		t.Errorf("no GSA vendor: %v", err)
+	}
+	if err := checkGSAServerRole(gsa, tlsWith("G2S_host")); err == nil {
+		t.Error("GSA vendor, G2S_host server certificate accepted")
+	}
+	if err := checkGSAServerRole(gsa, tlsWith("Certificate Services")); err != nil {
+		t.Errorf("GSA vendor, non-role OU: %v", err)
+	}
 }

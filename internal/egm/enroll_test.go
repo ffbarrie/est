@@ -31,7 +31,7 @@ type fakeEST struct {
 	vendor testCA // vendor root the server trusts for bootstrap
 
 	mu   sync.Mutex
-	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca", "cacerts-down"
+	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca", "wrong-role", "wrong-cn", "cacerts-down"
 	hits int
 
 	extraCACerts []*x509.Certificate // served after op.cert from /cacerts (rollover)
@@ -137,9 +137,16 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		case "foreign-ca":
 			issuer = newCA(t, nil)
 		}
+		cn, ou := csr.Subject.CommonName, csr.Subject.OrganizationalUnit
+		switch mode {
+		case "wrong-role":
+			ou = []string{"G2S_host"}
+		case "wrong-cn":
+			cn = "TST_SOMEONE-ELSE"
+		}
 		tmpl := &x509.Certificate{
 			SerialNumber: big.NewInt(time.Now().UnixNano()),
-			Subject:      pkix.Name{CommonName: csr.Subject.CommonName, SerialNumber: serial},
+			Subject:      pkix.Name{CommonName: cn, OrganizationalUnit: ou, SerialNumber: serial},
 			NotBefore:    time.Now().Add(-time.Hour),
 			NotAfter:     time.Now().Add(24 * time.Hour),
 			KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -210,7 +217,7 @@ func factoryMachine(t *testing.T, vendorRoot testCA, serial string) *Machine {
 	t.Helper()
 	issuing := newCA(t, &vendorRoot)
 	m := Open(filepath.Join(t.TempDir(), serial))
-	csrPEM, err := m.FactoryCSR(serial)
+	csrPEM, err := m.FactoryCSR(serial, "TST_"+serial)
 	if err != nil {
 		t.Fatalf("FactoryCSR: %v", err)
 	}
@@ -245,7 +252,8 @@ func TestBootstrapEnroll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BootstrapEnroll: %v", err)
 	}
-	if cert.Subject.SerialNumber != "AG-000123" || cert.Subject.CommonName != "AG-000123" {
+	// The G2S EGM identity: CN = EGM ID, OU = the role, plus the serial.
+	if ou := cert.Subject.OrganizationalUnit; cert.Subject.SerialNumber != "AG-000123" || cert.Subject.CommonName != "TST_AG-000123" || len(ou) != 1 || ou[0] != RoleOU {
 		t.Errorf("subject = %q", cert.Subject)
 	}
 	if err := cert.CheckSignatureFrom(est.op.cert); err != nil {
@@ -290,7 +298,7 @@ func TestBootstrapEnroll_Preconditions(t *testing.T) {
 	}
 
 	bare := Open(t.TempDir())
-	if _, err := bare.FactoryCSR("AG-2"); err != nil {
+	if _, err := bare.FactoryCSR("AG-2", "TST_"+"AG-2"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bare.BootstrapEnroll(context.Background(), est.url); !errors.Is(err, ErrNoFactoryIdentity) {
@@ -344,7 +352,7 @@ func TestBootstrapEnroll_Pending(t *testing.T) {
 }
 
 func TestBootstrapEnroll_BadResponses(t *testing.T) {
-	for _, mode := range []string{"wrong-key", "wrong-serial", "foreign-ca"} {
+	for _, mode := range []string{"wrong-key", "wrong-serial", "foreign-ca", "wrong-role", "wrong-cn"} {
 		t.Run(mode, func(t *testing.T) {
 			vendor := newCA(t, nil)
 			est := newFakeEST(t, vendor)
@@ -387,5 +395,34 @@ func TestBootstrapEnroll_BadURL(t *testing.T) {
 	commission(t, m, est)
 	if _, err := m.BootstrapEnroll(context.Background(), "http://plain.example"); err == nil {
 		t.Error("http URL: expected error")
+	}
+}
+
+// TestESTServerWithGSARole: the certificate service is not a GSA end
+// entity. An EST server whose certificate carries a GSA role (here the G2S
+// host role) is refused at commissioning and on every later connection.
+func TestESTServerWithGSARole(t *testing.T) {
+	op := newCA(t, nil)
+	host := op.serverCertOU(t, []string{"G2S_host"})
+
+	url := estServer(t, host, 200, pkcs7CT, b64(certsOnly(op.cert)))
+	cc, err := FetchCACertsProvisional(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Open(t.TempDir()).InstallOperatorTrust(cc, Fingerprint(op.cert)); err == nil || !strings.Contains(err.Error(), "GSA role") {
+		t.Fatalf("commissioning against a G2S host certificate: %v", err)
+	}
+
+	// Commissioned against a proper server; later the server presents a
+	// G2S host certificate from the same operator CA.
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := enrolledMachine(t, est, vendor)
+	est.mu.Lock()
+	est.tlsCert = est.op.serverCertOU(t, []string{"G2S_host"})
+	est.mu.Unlock()
+	if _, err := m.UpdateOperatorTrust(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "GSA role") {
+		t.Fatalf("connecting to a server with a G2S host certificate: %v", err)
 	}
 }

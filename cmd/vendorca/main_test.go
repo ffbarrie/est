@@ -17,7 +17,7 @@ func TestRun(t *testing.T) {
 
 	// A machine on the line produces its CSR (the egm side of the flow).
 	m := egm.Open(filepath.Join(work, "AG-000777"))
-	csrPEM, err := m.FactoryCSR("AG-000777")
+	csrPEM, err := m.FactoryCSR("AG-000777", "TST_"+"AG-000777")
 	if err != nil {
 		t.Fatalf("FactoryCSR: %v", err)
 	}
@@ -43,17 +43,17 @@ func TestRun(t *testing.T) {
 		{"help", []string{"help"}, 0, "Commands:"},
 		{"unknown command", []string{"frob"}, 2, ""},
 		{"init missing flags", []string{"init", "-dir", pki}, 2, ""},
-		{"issue before init", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-1"}, 1, ""},
-		{"init", []string{"init", "-dir", pki, "-vendor", "Acme Gaming"}, 0, "root.crt"},
-		{"init again", []string{"init", "-dir", pki, "-vendor", "Acme Gaming"}, 1, ""},
+		{"issue before init", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-1", "-egm-id", "TST_AG-1"}, 1, ""},
+		{"init", []string{"init", "-dir", pki, "-vendor", "Acme Gaming", "-gsa-id", "TST"}, 0, "root.crt"},
+		{"init again", []string{"init", "-dir", pki, "-vendor", "Acme Gaming", "-gsa-id", "TST"}, 1, ""},
 		{"sign missing flags", []string{"sign", "-dir", pki, "-csr", csrPath}, 2, ""},
-		{"sign not a CSR", []string{"sign", "-dir", pki, "-csr", notCSR, "-serial", "AG-000777", "-out", chainOut}, 1, ""},
-		{"sign serial mismatch", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000778", "-out", chainOut}, 1, ""},
-		{"sign", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000777", "-out", chainOut}, 0, "SERIALNUMBER=AG-000777"},
-		{"sign same serial again", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000777", "-out", chainOut}, 1, ""},
+		{"sign not a CSR", []string{"sign", "-dir", pki, "-csr", notCSR, "-serial", "AG-000777", "-egm-id", "TST_AG-000777", "-out", chainOut}, 1, ""},
+		{"sign serial mismatch", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000778", "-egm-id", "TST_AG-000778", "-out", chainOut}, 1, ""},
+		{"sign", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000777", "-egm-id", "TST_AG-000777", "-out", chainOut}, 0, "SERIALNUMBER=AG-000777"},
+		{"sign same serial again", []string{"sign", "-dir", pki, "-csr", csrPath, "-serial", "AG-000777", "-egm-id", "TST_AG-000777", "-out", chainOut}, 1, ""},
 		{"issue missing serial", []string{"issue", "-dir", pki, "-out", out}, 2, ""},
-		{"issue", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123", "-cn", "Phoenix 27"}, 0, "SERIALNUMBER=AG-000123"},
-		{"issue same serial", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123"}, 1, ""},
+		{"issue", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123", "-egm-id", "TST_AG-000123", "-cn", "Phoenix 27"}, 0, "SERIALNUMBER=AG-000123"},
+		{"issue same serial", []string{"issue", "-dir", pki, "-out", out, "-serial", "AG-000123", "-egm-id", "TST_AG-000123"}, 1, ""},
 		{"bad flag", []string{"issue", "-nope"}, 2, ""},
 		{"ship missing flags", []string{"ship", "-dir", pki, "-operator", "casino-a"}, 2, ""},
 		{"ship bad attr", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123", "-attr", "nokey"}, 2, ""},
@@ -96,5 +96,28 @@ func TestRun(t *testing.T) {
 	issued := egm.Open(filepath.Join(out, "AG-000123"))
 	if c, err := issued.FactoryCertificate(); err != nil || c == nil || c.Subject.CommonName != "Phoenix 27" {
 		t.Errorf("issued machine factory cert = %v, %v", c, err)
+	}
+}
+
+// TestRun_WithoutGSA: a vendor that doesn't make GSA G2S EGMs needs no GSA
+// ID, and signs device CSRs without EGM IDs.
+func TestRun_WithoutGSA(t *testing.T) {
+	work := t.TempDir()
+	pki := filepath.Join(work, "pki")
+	m := egm.Open(filepath.Join(work, "K-1"))
+	csrPEM, err := m.FactoryCSR("K-1", "TST_K-1") // the simulator's CSR; its subject's serial is what's checked
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPath := filepath.Join(work, "req.pem")
+	os.WriteFile(csrPath, csrPEM, 0o644)
+	for _, args := range [][]string{
+		{"init", "-dir", pki, "-vendor", "Kiosk Co"},
+		{"sign", "-dir", pki, "-csr", csrPath, "-serial", "K-1", "-out", filepath.Join(work, "chain.pem")},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,6 +269,12 @@ func TestValidate_OpenSSLBackend_OK(t *testing.T) {
 	if c.OpenSSLCA.OpenSSLPath != "openssl" {
 		t.Errorf("OpenSSLPath = %q, want normalized \"openssl\"", c.OpenSSLCA.OpenSSLPath)
 	}
+	// The issued EKU comes from openssl.cnf, not issued_ext_key_usage.
+	c.IssuedExtKeyUsage = []string{"clientAuth", "serverAuth"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "issued_ext_key_usage") {
+		t.Errorf("issued_ext_key_usage with openssl: %v", err)
+	}
+	c.IssuedExtKeyUsage = nil
 	if c.OpenSSLCA.ExtensionsSection != "est_extensions" {
 		t.Errorf("ExtensionsSection = %q, want normalized \"est_extensions\"", c.OpenSSLCA.ExtensionsSection)
 	}
@@ -446,11 +453,63 @@ func TestLoad_Vendors(t *testing.T) {
 func TestValidate_Vendors_OK(t *testing.T) {
 	c, f := validLocalConfig(t)
 	c.Vendors = []VendorConfig{
-		{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
-		{ID: "big-co-2", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+		{ID: "acme", IdentityProfile: "gsa-g2s", GSAManufacturerID: "ACM", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+		{ID: "big-co-2", IdentityProfile: "gsa-g2s", GSAManufacturerID: "BC2", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+		{ID: "kiosks", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
+		{ID: "printers", IdentityProfile: "generic", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f},
 	}
 	if err := c.Validate(); err != nil {
 		t.Errorf("Validate: unexpected error: %v", err)
+	}
+}
+
+func TestValidate_Vendors_IdentityProfile(t *testing.T) {
+	c, f := validLocalConfig(t)
+	for name, v := range map[string]VendorConfig{
+		"unknown profile":        {IdentityProfile: "gsa"},
+		"GSA ID without profile": {GSAManufacturerID: "ACM"},
+		"GSA ID, generic":        {IdentityProfile: "generic", GSAManufacturerID: "ACM"},
+	} {
+		v.ID, v.TrustAnchorFiles, v.DeviceMetadataFile = "v", []string{f}, f
+		c.Vendors = []VendorConfig{v}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "identity_profile") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestValidate_IssuedExtKeyUsage(t *testing.T) {
+	for _, ok := range [][]string{nil, {"clientAuth"}, {"clientAuth", "serverAuth"}, {"serverAuth"}} {
+		c, _ := validLocalConfig(t)
+		c.IssuedExtKeyUsage = ok
+		if err := c.Validate(); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, bad := range [][]string{{"codeSigning"}, {"clientAuth", "clientAuth"}, {"ClientAuth"}} {
+		c, _ := validLocalConfig(t)
+		c.IssuedExtKeyUsage = bad
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "issued_ext_key_usage") {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+}
+
+func TestValidate_Vendors_GSAManufacturerID(t *testing.T) {
+	c, f := validLocalConfig(t)
+	for name, ids := range map[string][]string{
+		"missing":   {""},
+		"too short": {"AC"},
+		"lowercase": {"acm"},
+		"duplicate": {"ACM", "ACM"},
+	} {
+		c.Vendors = nil
+		for i, id := range ids {
+			c.Vendors = append(c.Vendors, VendorConfig{ID: fmt.Sprintf("v%d", i), IdentityProfile: "gsa-g2s", GSAManufacturerID: id, TrustAnchorFiles: []string{f}, DeviceMetadataFile: f})
+		}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "gsa_manufacturer_id") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -323,4 +324,34 @@ func TestRevocation_Cutover(t *testing.T) {
 	}
 	crlFrom("/crl", oldCert)
 	crlFrom("/crl/"+revocation.CAID(newCert), newCert)
+}
+
+// TestCASetup_IssuedExtKeyUsage: the local CA issues with the configured EKU
+// (client auth by default; GSA EGMs, which are also TLS servers, need both).
+func TestCASetup_IssuedExtKeyUsage(t *testing.T) {
+	cfgPath, _ := rolloverFixture(t, "Casino Root CA")
+	for _, tc := range []struct {
+		cfg  []string
+		want []x509.ExtKeyUsage
+	}{
+		{nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}},
+		{[]string{"clientAuth", "serverAuth"}, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}},
+		{[]string{"serverAuth"}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+	} {
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.IssuedExtKeyUsage = tc.cfg
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		cas, err := newCASetup(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cas.local.ExtKeyUsage, tc.want) {
+			t.Errorf("%v: ExtKeyUsage %v, want %v", tc.cfg, cas.local.ExtKeyUsage, tc.want)
+		}
+	}
 }

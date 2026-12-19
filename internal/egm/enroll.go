@@ -135,8 +135,15 @@ func (m *Machine) BootstrapEnroll(ctx context.Context, serverURL string) (*x509.
 	if err != nil {
 		return nil, err
 	}
+	egmID, err := m.EGMID()
+	if err != nil {
+		return nil, err
+	}
+	// The G2S EGM identity (GSA Network & Security Specification v2.1
+	// §2.6.4.2): CN = EGM ID, OU = the G2S EGM role; plus the serial estd
+	// binds the certificate to.
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject: pkix.Name{CommonName: serial, SerialNumber: serial},
+		Subject: pkix.Name{CommonName: egmID, OrganizationalUnit: []string{RoleOU}, SerialNumber: serial},
 	}, opSE)
 	if err != nil {
 		return nil, fmt.Errorf("egm: create CSR: %w", err)
@@ -155,7 +162,7 @@ func (m *Machine) BootstrapEnroll(ctx context.Context, serverURL string) (*x509.
 		return nil, err
 	}
 
-	issued, chain, err := m.acceptOperatorCert(certs, opSE.Public(), serial, anchors)
+	issued, chain, err := m.acceptOperatorCert(certs, opSE.Public(), serial, egmID, anchors)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +223,9 @@ func (m *Machine) estClient(serverURL string, anchors []*x509.Certificate, clien
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("egm: EST server presented no certificate")
+			}
+			if err := checkNotGSARole(cs.PeerCertificates[0]); err != nil {
+				return err
 			}
 			inter := x509.NewCertPool()
 			for _, c := range append(append([]*x509.Certificate{}, cs.PeerCertificates[1:]...), operatorCerts...) {
@@ -289,7 +299,7 @@ func postEnroll(ctx context.Context, client *http.Client, serverURL, endpoint st
 // pub, carry the machine's serial as subject serialNumber, be an
 // end-entity certificate, and verify to the operator anchor for TLS client
 // authentication.
-func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.PublicKey, serial string, anchors []*x509.Certificate) (*x509.Certificate, []*x509.Certificate, error) {
+func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.PublicKey, serial, egmID string, anchors []*x509.Certificate) (*x509.Certificate, []*x509.Certificate, error) {
 	type equaler interface {
 		Equal(x crypto.PublicKey) bool
 	}
@@ -310,6 +320,15 @@ func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.Publi
 	}
 	if issued.IsCA {
 		return nil, nil, fmt.Errorf("%w: issued certificate is a CA", ErrBadEnrollResponse)
+	}
+	// GSA §2.6.4.4: before using a certificate, an end entity must check
+	// it names the role it acts in. A machine is a G2S EGM: the OU must be
+	// exactly that role, the CN its own EGM ID.
+	if ou := issued.Subject.OrganizationalUnit; len(ou) != 1 || ou[0] != RoleOU {
+		return nil, nil, fmt.Errorf("%w: OU %q, a G2S EGM certificate must have exactly %s", ErrBadEnrollResponse, ou, RoleOU)
+	}
+	if issued.Subject.CommonName != egmID {
+		return nil, nil, fmt.Errorf("%w: CN %q, machine's EGM ID is %q", ErrBadEnrollResponse, issued.Subject.CommonName, egmID)
 	}
 
 	var operatorCerts []*x509.Certificate
@@ -362,3 +381,19 @@ func (m *Machine) OperatorChainPath() string {
 	return filepath.Join(m.Dir, OperatorDir, OperatorChainFile)
 }
 func (m *Machine) OperatorKeyPath() string { return filepath.Join(m.Dir, OperatorDir, OperatorKeyFile) }
+
+// checkNotGSARole refuses an EST server whose TLS certificate carries a GSA
+// application-layer role (an OU starting G2S_, PUI_ or S2S_). The
+// certificate service isn't a GSA end entity; a certificate made for a G2S
+// host or any other role must not be accepted as the EST server's, nor the
+// EST server's mistaken for one.
+func checkNotGSARole(cert *x509.Certificate) error {
+	for _, ou := range cert.Subject.OrganizationalUnit {
+		for _, p := range []string{"G2S_", "PUI_", "S2S_"} {
+			if strings.HasPrefix(ou, p) {
+				return fmt.Errorf("egm: EST server certificate %q carries the GSA role %q; the certificate service must not be a GSA end entity", cert.Subject, ou)
+			}
+		}
+	}
+	return nil
+}

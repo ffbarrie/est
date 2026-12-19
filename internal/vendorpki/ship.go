@@ -32,6 +32,7 @@ import (
 // ShippedDevice is one record in an operator's metadata file.
 type ShippedDevice struct {
 	SerialNumber string            `json:"serial_number"`
+	EGMID        string            `json:"egm_id,omitempty"`
 	Model        string            `json:"model,omitempty"`
 	Attributes   map[string]string `json:"attributes,omitempty"`
 }
@@ -131,9 +132,17 @@ func Ship(pkiDir string, opts ShipOptions) error {
 	for _, d := range mf.Devices {
 		bySerial[d.SerialNumber] = d
 	}
+	egmIDs := make(map[string]string, len(opts.Serials))
+	for _, serial := range opts.Serials {
+		id, err := EGMID(pkiDir, serial)
+		if err != nil {
+			return err
+		}
+		egmIDs[serial] = id
+	}
 	now := time.Now().UTC()
 	for _, serial := range opts.Serials {
-		bySerial[serial] = ShippedDevice{SerialNumber: serial, Model: opts.Model, Attributes: copyAttrs(opts.Attributes)}
+		bySerial[serial] = ShippedDevice{SerialNumber: serial, EGMID: egmIDs[serial], Model: opts.Model, Attributes: copyAttrs(opts.Attributes)}
 		ledger[serial] = shipment{Operator: opts.Operator, ShippedAt: now}
 	}
 

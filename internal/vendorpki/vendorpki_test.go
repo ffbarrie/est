@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,7 +38,7 @@ func readCert(t *testing.T, path string) *x509.Certificate {
 func initPKI(t testing.TB) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "acme-pki")
-	if err := Init(dir, "Acme Gaming"); err != nil {
+	if err := Init(dir, "Acme Gaming", "ACM"); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return dir
@@ -82,14 +83,14 @@ func TestInit_TwoTierProfile(t *testing.T) {
 func TestInit_RefusesToOverwrite(t *testing.T) {
 	dir := initPKI(t)
 	before, _ := os.ReadFile(RootCertPath(dir))
-	if err := Init(dir, "Acme Gaming"); !errors.Is(err, ErrExists) {
+	if err := Init(dir, "Acme Gaming", "ACM"); !errors.Is(err, ErrExists) {
 		t.Fatalf("second Init err = %v, want ErrExists", err)
 	}
 	after, _ := os.ReadFile(RootCertPath(dir))
 	if string(before) != string(after) {
 		t.Error("root certificate changed after refused Init")
 	}
-	if err := Init(t.TempDir(), ""); err == nil {
+	if err := Init(t.TempDir(), "", "ACM"); err == nil {
 		t.Error("Init with empty vendor name: expected error")
 	}
 }
@@ -129,7 +130,7 @@ func TestSign_FactoryCertificateProfile(t *testing.T) {
 		t.Fatalf("create CSR: %v", err)
 	}
 
-	chain, err := Sign(pki, csr, SignOptions{Serial: "AG-000123"})
+	chain, err := Sign(pki, csr, SignOptions{EGMID: "ACM_" + "AG-000123", Serial: "AG-000123"})
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
@@ -195,7 +196,7 @@ func TestSign_FactoryCertificateProfile(t *testing.T) {
 
 func TestSign_CustomCommonName(t *testing.T) {
 	pki := initPKI(t)
-	chain, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{Serial: "AG-1", CommonName: "Phoenix 27"})
+	chain, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1", CommonName: "Phoenix 27"})
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
@@ -214,26 +215,26 @@ func TestSign_StrictSerial(t *testing.T) {
 	}
 	for name, subj := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := Sign(pki, deviceCSR(t, newP256(t), subj), SignOptions{Serial: "AG-000123"})
+			_, err := Sign(pki, deviceCSR(t, newP256(t), subj), SignOptions{EGMID: "ACM_" + "AG-000123", Serial: "AG-000123"})
 			if !errors.Is(err, ErrSerialMismatch) {
 				t.Errorf("err = %v, want ErrSerialMismatch", err)
 			}
 		})
 	}
 	// None of the refused requests consumed the serial.
-	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-000123"}), SignOptions{Serial: "AG-000123"}); err != nil {
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-000123"}), SignOptions{EGMID: "ACM_" + "AG-000123", Serial: "AG-000123"}); err != nil {
 		t.Errorf("valid request after refusals: %v", err)
 	}
 }
 
 func TestSign_SerialIssuedOnlyOnce(t *testing.T) {
 	pki := initPKI(t)
-	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{Serial: "AG-1"}); err != nil {
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1"}); err != nil {
 		t.Fatalf("first Sign: %v", err)
 	}
 	before, _ := os.ReadFile(filepath.Join(pki, "issued", "AG-1.crt"))
 	// A second device (different key) claiming the same serial: a clone.
-	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{Serial: "AG-1"}); !errors.Is(err, ErrExists) {
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1"}); !errors.Is(err, ErrExists) {
 		t.Fatalf("second Sign err = %v, want ErrExists", err)
 	}
 	after, _ := os.ReadFile(filepath.Join(pki, "issued", "AG-1.crt"))
@@ -246,7 +247,7 @@ func TestSign_ProofOfPossession(t *testing.T) {
 	pki := initPKI(t)
 	der := deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"})
 	der[len(der)-1] ^= 0xff // corrupt the signature
-	if _, err := Sign(pki, der, SignOptions{Serial: "AG-1"}); !errors.Is(err, ErrBadCSRSignature) {
+	if _, err := Sign(pki, der, SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1"}); !errors.Is(err, ErrBadCSRSignature) {
 		t.Errorf("err = %v, want ErrBadCSRSignature", err)
 	}
 }
@@ -265,12 +266,12 @@ func TestSign_KeyPolicy(t *testing.T) {
 	for name, k := range ok {
 		i++
 		serial := "OK-" + string(rune('0'+i))
-		if _, err := Sign(pki, deviceCSR(t, k, pkix.Name{SerialNumber: serial}), SignOptions{Serial: serial}); err != nil {
+		if _, err := Sign(pki, deviceCSR(t, k, pkix.Name{SerialNumber: serial}), SignOptions{EGMID: "ACM_" + serial, Serial: serial}); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	for name, k := range bad {
-		if _, err := Sign(pki, deviceCSR(t, k, pkix.Name{SerialNumber: "BAD-1"}), SignOptions{Serial: "BAD-1"}); !errors.Is(err, ErrUnsupportedKey) {
+		if _, err := Sign(pki, deviceCSR(t, k, pkix.Name{SerialNumber: "BAD-1"}), SignOptions{EGMID: "ACM_" + "BAD-1", Serial: "BAD-1"}); !errors.Is(err, ErrUnsupportedKey) {
 			t.Errorf("%s: err = %v, want ErrUnsupportedKey", name, err)
 		}
 	}
@@ -280,14 +281,94 @@ func TestSign_Errors(t *testing.T) {
 	pki := initPKI(t)
 	for _, serial := range []string{"", "../etc", "AG 1", "-AG", "a/b", string(make([]byte, 65))} {
 		csr := deviceCSR(t, newP256(t), pkix.Name{SerialNumber: serial})
-		if _, err := Sign(pki, csr, SignOptions{Serial: serial}); err == nil {
+		if _, err := Sign(pki, csr, SignOptions{EGMID: "ACM_" + serial, Serial: serial}); err == nil {
 			t.Errorf("serial %q: expected error", serial)
 		}
 	}
-	if _, err := Sign(pki, []byte("not a csr"), SignOptions{Serial: "AG-1"}); err == nil {
+	if _, err := Sign(pki, []byte("not a csr"), SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1"}); err == nil {
 		t.Error("garbage CSR: expected error")
 	}
-	if _, err := Sign(t.TempDir(), deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{Serial: "AG-1"}); err == nil {
+	if _, err := Sign(t.TempDir(), deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "AG-1"}), SignOptions{EGMID: "ACM_" + "AG-1", Serial: "AG-1"}); err == nil {
 		t.Error("Sign without init: expected error")
+	}
+}
+
+// TestSign_EGMIDs: a machine given a G2S EGM ID gets one with the vendor's
+// GSA prefix, unique across everything this factory CA issued — also
+// ignoring case and insignificant spaces, which X.509 name matching ignores.
+// TestSign_WithoutGSA: EGM IDs are optional; a vendor without a GSA
+// manufacturer ID signs device certificates without them, and can't assign
+// any.
+func TestSign_WithoutGSA(t *testing.T) {
+	pki := t.TempDir()
+	if err := Init(pki, "Kiosk Co", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "K-1"}), SignOptions{Serial: "K-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := EGMID(pki, "K-1"); id != "" || err != nil {
+		t.Errorf("EGMID = %q, %v; want none", id, err)
+	}
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "K-2"}), SignOptions{Serial: "K-2", EGMID: "ACM_1"}); err == nil || !strings.Contains(err.Error(), "no GSA manufacturer ID") {
+		t.Errorf("EGM ID without a GSA ID: %v", err)
+	}
+	if err := Init(t.TempDir(), "Bad", "acm"); err == nil {
+		t.Error("invalid GSA ID accepted")
+	}
+}
+
+func TestSign_EGMIDs(t *testing.T) {
+	pki := initPKI(t)
+	sign := func(serial, egmID string) error {
+		_, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: serial}), SignOptions{Serial: serial, EGMID: egmID})
+		return err
+	}
+	for name, id := range map[string]string{
+		"other prefix":    "OTH_1",
+		"no underscore":   "ACM-1",
+		"suffix too long": "ACM_12345678901234567890123456789",
+	} {
+		if err := sign("AG-"+strings.ReplaceAll(name, " ", "-"), id); err == nil {
+			t.Errorf("%s: EGM ID %q accepted", name, id)
+		}
+	}
+	if err := sign("AG-1", "ACM_00:1A:2B:3C:4D:5E"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sign("AG-5", "ACM_slot  12"); err != nil {
+		t.Fatal(err)
+	}
+	for _, dup := range []string{"ACM_00:1A:2B:3C:4D:5E", "ACM_00:1a:2b:3c:4d:5e", "ACM_slot 12", "ACM_SLOT 12 "} {
+		if err := sign("AG-2", dup); !errors.Is(err, ErrEGMIDTaken) {
+			t.Errorf("duplicate %q: %v", dup, err)
+		}
+	}
+	// A refused serial doesn't keep the EGM ID it asked for.
+	if err := sign("AG-1", "ACM_7"); !errors.Is(err, ErrExists) {
+		t.Fatalf("serial issued twice: %v", err)
+	}
+	if err := sign("AG-3", "ACM_7"); err != nil {
+		t.Errorf("EGM ID left reserved by a refused request: %v", err)
+	}
+	// The race the reservation guards: the serial looked free, then the
+	// certificate can't be recorded (simulated by a dangling symlink, which
+	// Stat reports as missing but O_EXCL refuses). The EGM ID is released.
+	link := filepath.Join(pki, "issued", "AG-9.crt")
+	if err := os.Symlink(filepath.Join(pki, "nowhere"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := sign("AG-9", "ACM_9"); !errors.Is(err, ErrExists) {
+		t.Fatalf("recording blocked: %v", err)
+	}
+	os.Remove(link)
+	if err := sign("AG-10", "ACM_9"); err != nil {
+		t.Errorf("EGM ID still reserved after a failed issuance: %v", err)
+	}
+	if id, err := EGMID(pki, "AG-1"); err != nil || id != "ACM_00:1A:2B:3C:4D:5E" {
+		t.Errorf("recorded EGM ID %q, %v", id, err)
+	}
+	if err := Init(t.TempDir(), "Acme", "ac"); err == nil {
+		t.Error("Init accepted an invalid GSA manufacturer ID")
 	}
 }

@@ -55,6 +55,9 @@ x509_extensions = est_extensions
 # deployment where clients supply their own identifying fields.
 commonName             = supplied
 organizationName       = optional
+# Keep the OU: with the GSA profile it is the role (OU=G2S_egm for an EGM),
+# which the CA must not change (GSA Network & Security Specification v2.1
+# §2.6.4.2). estd refuses unregistered OUs before openssl sees the CSR.
 organizationalUnitName = optional
 countryName            = optional
 # Keeps a device serial number (subject serialNumber, OID 2.5.4.5) in the
@@ -68,6 +71,8 @@ serialNumber           = optional
 # never derived from the CSR, regardless of copy_extensions.
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
+# Add serverAuth for devices that are also TLS servers, such as GSA G2S EGMs
+# (their hosts call them; GSA §2.5 recommends both).
 extendedKeyUsage = clientAuth
 # With "revocation" configured in estd, tell relying parties where to check
 # revocation: estd's revocation listener (its revocation.base_url). openssl,

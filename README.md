@@ -14,7 +14,12 @@ REST API. See [CA backends](#ca-backends) below.
 - **Auth:** mutual TLS only, for every endpoint. `/cacerts` and `/csrattrs` accept an anonymous connection (no client
   certificate) per RFC 7030 — that's their bootstrap use case. `/simpleenroll` and `/simplereenroll` require a client
   certificate the server already trusts, and an operational client certificate only ever entitles its holder to a
-  certificate for **its own identity** (same Subject CN, subject `serialNumber` and SAN set) on either endpoint.
+  certificate for **its own identity** (the same subject attributes — CN, OU and `serialNumber` included — and SAN
+  set) on either endpoint.
+- **Identity profiles:** a bootstrapping device gets exactly the identity its vendor registered for it, never one it
+  picks. By default that's `CN=<common_name or serial>`; a vendor of GSA G2S slot machines can opt in to the `gsa-g2s`
+  profile, which issues the identity the GSA Network & Security Specification v2.1 prescribes (`CN=<EGM ID>,
+  OU=G2S_egm`). See [Identity profiles](#identity-profiles-generic-and-gsa-g2s).
 - **Revocation:** estd revokes a device's earlier certificates when the device bootstraps again (e.g. after a RAM
   clear), operators revoke certificates or whole machines with `estd revoke` (key compromise, decommissioning), and
   estd refuses revoked certificates on `/simpleenroll` and `/simplereenroll`. With the `local` or `openssl` CA
@@ -91,7 +96,7 @@ field reference below.
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
-| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
+| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, gsa_manufacturer_id, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
 
 ### CA backends
 
@@ -191,6 +196,8 @@ Each manufacturer is configured as a vendor with its own trust pool and its own 
   {
     "id": "acme",
     "name": "Acme Gaming",
+    "identity_profile": "gsa-g2s",
+    "gsa_manufacturer_id": "ACM",
     "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
     "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
   }
@@ -203,10 +210,14 @@ manufacturer is implicit — a record's vendor is whichever vendor's file it cam
 ```json
 {
   "devices": [
-    {"serial_number": "AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
+    {"serial_number": "AG-000123", "egm_id": "ACM_000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
   ]
 }
 ```
+
+What else a record holds depends on the vendor's `identity_profile` (see
+[Identity profiles](#identity-profiles-generic-and-gsa-g2s)): with the default `generic` profile, an optional
+`common_name`; with `gsa-g2s`, as above, the machine's `egm_id`.
 
 The factory certificate proves the device is genuine; the metadata proves it was shipped to this operator. A
 `/simpleenroll` authenticated with a vendor's factory certificate succeeds only if **all** of these hold:
@@ -214,6 +225,9 @@ The factory certificate proves the device is genuine; the metadata proves it was
 1. The factory certificate's subject has a `serialNumber` attribute (OID 2.5.4.5, where 802.1AR puts it).
 2. That serial number appears in **that vendor's** metadata file (exact, case-sensitive match).
 3. The CSR's subject `serialNumber` equals it — a device can only obtain a certificate in its own name.
+4. The CSR's subject is exactly the device's registered identity plus `serialNumber=<serial>` — `CN=<common_name or
+   serial>` with the generic profile, `CN=<egm_id>, OU=G2S_egm` with `gsa-g2s`; one of each, no other attributes — and
+   the CSR requests no extensions (so no SANs). estd checks the identity; it never rewrites it.
 
 Rejections are `403` with a short reason, and are logged. Further rules:
 
@@ -228,9 +242,9 @@ Rejections are `403` with a short reason, and are logged. Further rules:
   `DeviceSerial`, `DeviceModel` and `DeviceAttributes`. Certificates renewed from it carry the same device link.
 - **Operational clients** (certificates chaining to `client_ca_files`) may only enroll or renew their own identity,
   with or without vendors configured.
-- **openssl backend:** the CA policy must keep `serialNumber` (`serialNumber = optional` under the policy section, as
-  in [openssl-ca.example.cnf](openssl-ca.example.cnf)); otherwise issued certificates lose the device serial and
-  later re-enrollment fails the identity check.
+- **openssl backend:** the CA policy must keep `serialNumber` and the OU (`serialNumber = optional` and
+  `organizationalUnitName = optional` under the policy section, as in [openssl-ca.example.cnf](openssl-ca.example.cnf));
+  `openssl ca` drops fields its policy doesn't list, and the certificate would lose the device serial or its role.
 
 Not yet covered: the metadata channel itself is a trusted file — signing it (so a tampered file is detected) and
 revocation checking of factory certificates are open follow-ups.
@@ -250,13 +264,19 @@ on real hardware:
 ```bash
 go build -o vendorca ./cmd/vendorca && go build -o egm ./cmd/egm
 
-./vendorca init -dir ./acme-pki -vendor "Acme Gaming"                                         # once per vendor
-./egm factory-csr -dir ./machines/AG-000123 -serial AG-000123 -out ag123.csr                  # on the machine
-./vendorca sign -dir ./acme-pki -csr ag123.csr -serial AG-000123 -cn "Phoenix 27" -out ag123-chain.pem  # factory CA
+./vendorca init -dir ./acme-pki -vendor "Acme Gaming" -gsa-id ACM                                       # once per vendor
+./egm factory-csr -dir ./machines/AG-000123 -serial AG-000123 -egm-id ACM_000123 -out ag123.csr         # on the machine
+./vendorca sign -dir ./acme-pki -csr ag123.csr -serial AG-000123 -egm-id ACM_000123 -cn "Phoenix 27" -out ag123-chain.pem
 ./egm factory-install -dir ./machines/AG-000123 -chain ag123-chain.pem -root ./acme-pki/root.crt         # on the machine
 ./egm status -dir ./machines/AG-000123
 ```
 
+- **The line assigns each machine a serial and, for a GSA vendor, an EGM ID.** The simulated machine (`egm`, a G2S
+  EGM) stores both (`factory/serial`, `factory/egm-id`). `-gsa-id` at `init` and `-egm-id` at `sign` are optional — a
+  vendor of other devices leaves them out, and its metadata has no `egm_id`. Given an EGM ID, `vendorca sign` refuses
+  one that isn't the vendor's or that it already assigned to another machine (ignoring case and spaces), records it in
+  `<pki>/issued/<serial>.egmid`, and `vendorca ship` puts it in the operator's metadata (for an estd vendor with the
+  `gsa-g2s` profile). The factory certificate itself is unchanged: the EGM ID is for the operator certificate.
 - **`vendorca init`** writes `root.crt`/`root.key` (P-384, 25 years: the trust anchor operators import — put
   `root.crt` in the vendor's `trust_anchor_files`) and `issuing.crt`/`issuing.key` (P-256, 15 years, `pathlen:0`,
   signed by the root). The root key is used only to sign the issuing CA, as an offline root would be.
@@ -273,7 +293,7 @@ go build -o vendorca ./cmd/vendorca && go build -o egm ./cmd/egm
 - **`egm factory-install`** accepts the chain only if the certificate is for the machine's own key and serial, is an
   end-entity certificate allowing client auth, and is signed by the next certificate (a CA) — and, with `-root`,
   verifies to the vendor root.
-- **`vendorca issue -dir <pki> -out <machines> -serial ...`** is a test-setup shortcut that runs all three steps for
+- **`vendorca issue -dir <pki> -out <machines> -serial ... -egm-id ...`** is a test-setup shortcut that runs all three steps for
   one machine through the same code.
 
 A machine's directory mirrors a cabinet's storage:
@@ -350,13 +370,55 @@ Once commissioned, the machine enrolls with its factory identity and gets its **
   layer, before the machine presents anything.
 - **The machine authenticates with its factory chain**, the TLS signature made by the factory secure element.
 - A **new operator key** is generated in its own simulated secure element (`operator/ldevid.key`), separate from the
-  factory key. The CSR's subject is the serial number as both `serialNumber` and `CN`. If an attempt fails, the next one
-  reuses the same key.
-- The returned certificate is accepted only if it is for the operator key and the machine's serial, isn't a CA, and
-  verifies to the operator anchor for TLS client auth. It's stored as `operator/ldevid.crt` and `ldevid-chain.pem`;
+  factory key. The CSR's subject is the G2S EGM identity: `CN=<EGM ID>, OU=G2S_egm`, plus `serialNumber`. If an attempt
+  fails, the next one reuses the same key.
+- The returned certificate is accepted only if it is for the operator key and the machine's serial, has exactly the
+  `G2S_egm` OU and the machine's EGM ID as CN (GSA §2.6.4.4: check the role before using a certificate), isn't a CA,
+  and verifies to the operator anchor for TLS client auth.
+- **The EST server must not carry a GSA role.** At commissioning and on every connection, a server certificate with an
+  OU starting `G2S_`, `PUI_` or `S2S_` is refused: a G2S host's certificate is not the certificate service's. It's stored as `operator/ldevid.crt` and `ldevid-chain.pem`;
   enrolling again is refused (renewal is a separate step).
 - **Refusals are shown with the server's reason** (e.g. `HTTP 403: device is not registered with this operator`).
   A `202` + `Retry-After` (manual approval, not yet used by estd) is reported as pending and exits with code 3.
+
+### Identity profiles: generic and gsa-g2s
+
+estd itself isn't tied to any industry standard. Each vendor has an `identity_profile` that decides what identity its
+devices get at bootstrap; renewals then keep that identity exactly (every subject attribute and the SAN set).
+
+| | `generic` (default) | `gsa-g2s` |
+|---|---|---|
+| For | any device | GSA G2S slot machines (EGMs) |
+| Vendor config | — | `gsa_manufacturer_id` (3 characters A-Z/0-9, unique across vendors) |
+| Metadata record | optional `common_name` (`egm_id` refused) | required `egm_id` (`common_name` refused) |
+| Issued subject | `CN=<common_name, or the serial>`, `serialNumber` | `CN=<egm_id>, OU=G2S_egm`, `serialNumber` |
+
+**For every vendor:**
+
+- **Keys.** RSA 2048–8192 bits or ECDSA P-256/P-384/P-521, checked before any CA backend (`400` otherwise).
+- **Extended key usage** comes from the CA, never the CSR: `issued_ext_key_usage` for the local CA (default
+  `["clientAuth"]`), the extensions section of openssl.cnf for openssl, the certificate profile for EJBCA. Devices that
+  are also TLS servers need `serverAuth` too.
+
+**With `gsa-g2s`** (GSA Network & Security Specification v2.1):
+
+- **EGM IDs.** `egm_id` is the machine's G2S EGM ID, which the manufacturer assigns: its GSA manufacturer ID, `_`, then
+  1-28 printable ASCII characters in whatever scheme it uses (an incrementing number, the MAC address, ...) — the G2S
+  schema's `t_uniqueIdentifier32`. A metadata file is refused (at startup, or kept at the previous version on reload)
+  if an `egm_id` is malformed, doesn't start with that vendor's prefix, or repeats another record's — also ignoring
+  case and runs of spaces, which X.509 name matching ignores in a CN. Vendors' prefixes must differ, which keeps EGM
+  IDs unique across vendors.
+- **Subject.** `CN=<EGM ID>, OU=G2S_egm` (§2.6.4.2, Table 2.2), plus the `serialNumber` estd binds the certificate to.
+  The CA may add elements but must not change CN or OU, which is why estd checks rather than rewrites. The OU *is* the
+  role — peers accept or refuse a connection on it (§2.6.4.4) — so bootstrap only ever issues `G2S_egm`.
+- **Both client and server authentication** (§2.5): an EGM is a TLS client of its hosts and a server they call. Set
+  `"issued_ext_key_usage": ["clientAuth", "serverAuth"]` (or the openssl.cnf equivalent).
+- **estd is not a GSA end entity.** When any vendor uses `gsa-g2s`, estd refuses to start if its own TLS certificate has
+  a `G2S_*`, `PUI_*` or `S2S_*` OU, so no EGM checking roles can take it for a G2S host; `egm` refuses such a server
+  too. estd's certificate needs a DNS/IP SAN for the URL machines use instead.
+- **G2S hosts** (`CN=<host ID>, OU=G2S_host`, the host ID arriving in DHCP option 43's `g2sCC` `+hostId`) need nothing
+  special: they get their first certificate outside vendor bootstrap and can renew it, unchanged, as operational
+  clients (`client_ca_files`). Bootstrap never issues the host role.
 
 ### Renewal and RAM clear: `egm reenroll`, `egm ram-clear`
 

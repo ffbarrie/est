@@ -29,6 +29,22 @@ type Device struct {
 	// attribute (OID 2.5.4.5) of the device's factory certificate.
 	SerialNumber string `json:"serial_number"`
 
+	// Profile is the vendor's identity profile (ProfileGeneric or
+	// ProfileGSAG2S), set by the registry like Vendor.
+	Profile string `json:"-"`
+
+	// CommonName is the CN the device's operator certificate gets, with
+	// the generic profile. Optional; defaults to SerialNumber. Not used
+	// with the gsa-g2s profile, where the CN is the EGM ID.
+	CommonName string `json:"common_name,omitempty"`
+
+	// EGMID is the device's G2S EGM ID with the gsa-g2s profile, assigned
+	// by the manufacturer (its GSA prefix, '_', then the manufacturer's own
+	// scheme); the operator certificate's CN must be exactly this (GSA
+	// Network & Security Specification v2.1 §2.6.4). Required with that
+	// profile, refused with the generic one.
+	EGMID string `json:"egm_id,omitempty"`
+
 	// Model is the vendor's model name or number, if supplied.
 	Model string `json:"model,omitempty"`
 
@@ -36,6 +52,18 @@ type Device struct {
 	// firmware version, ship date, ...). The server does not interpret
 	// them; they are recorded alongside issued certificates.
 	Attributes map[string]string `json:"attributes,omitempty"`
+}
+
+// Identity returns the subject CN and OUs the device's operator
+// certificate must carry (besides its serialNumber), per its profile.
+func (d *Device) Identity() (cn string, ous []string) {
+	if d.Profile == ProfileGSAG2S {
+		return d.EGMID, []string{OUG2SEGM}
+	}
+	if d.CommonName != "" {
+		return d.CommonName, nil
+	}
+	return d.SerialNumber, nil
 }
 
 // ErrUnknownDevice indicates no metadata record exists for the requested

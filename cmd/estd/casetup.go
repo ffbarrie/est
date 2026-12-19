@@ -99,6 +99,17 @@ func newCurrentCA(cfg *config.Config) (*caSetup, error) {
 			return nil, err
 		}
 		local := ca.NewLocalCA(caCert, caKey, ca.RandomSerialSource{}, time.Duration(cfg.CertValidity))
+		if len(cfg.IssuedExtKeyUsage) > 0 {
+			local.ExtKeyUsage = nil
+			for _, u := range cfg.IssuedExtKeyUsage {
+				switch u {
+				case "clientAuth":
+					local.ExtKeyUsage = append(local.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
+				case "serverAuth":
+					local.ExtKeyUsage = append(local.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+				}
+			}
+		}
 		return &caSetup{backend: local, caCert: caCert, caKey: caKey, local: local}, nil
 	}
 }

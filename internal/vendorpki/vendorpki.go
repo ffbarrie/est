@@ -22,11 +22,13 @@
 //	<dir>/root.key     root CA private key (0600)
 //	<dir>/issuing.crt  issuing CA certificate
 //	<dir>/issuing.key  issuing CA private key (0600)
-//	<dir>/vendor.json  vendor name, used as the subject O of issued certs
+//	<dir>/vendor.json  vendor name (subject O of issued certs) and GSA manufacturer ID
 //
 // and, as factory certificates are issued by Sign:
 //
-//	<dir>/issued/<serial>.crt  one per serial; a serial is never issued twice
+//	<dir>/issued/<serial>.crt    one per serial; a serial is never issued twice
+//	<dir>/issued/<serial>.egmid  the EGM ID assigned to that machine
+//	<dir>/egm-ids/<hex>          one per EGM ID (case/space-folded): uniqueness
 package vendorpki
 
 import (
@@ -39,14 +41,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -57,6 +62,7 @@ const (
 	issuingKeyFile  = "issuing.key"
 	vendorFile      = "vendor.json"
 	issuedDirName   = "issued"
+	egmIDsDirName   = "egm-ids"
 )
 
 // Validity periods for the CA tiers. Factory certificates themselves get
@@ -78,17 +84,39 @@ var FactoryCertNotAfter = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 // orphan every device already shipped.
 var ErrExists = errors.New("vendorpki: already exists")
 
-var serialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var (
+	serialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+	// G2S unique identifiers (GSA G2S schema t_uniqueIdentifier32): the
+	// GSA manufacturer prefix, '_', then 1-28 printable ASCII characters
+	// in the manufacturer's own scheme. Kept here rather than imported:
+	// the vendor side doesn't share code with estd.
+	egmIDPattern        = regexp.MustCompile(`^[A-Z0-9]{3}_[ -~]{1,28}$`)
+	manufacturerPattern = regexp.MustCompile(`^[A-Z0-9]{3}$`)
+)
+
+// ErrEGMIDTaken: another machine already has this EGM ID (ignoring case
+// and spaces, which X.509 name matching ignores too).
+var ErrEGMIDTaken = errors.New("vendorpki: EGM ID already assigned to another machine")
 
 type vendorInfo struct {
 	Name string `json:"name"`
+	// GSAManufacturerID is the vendor's GSA-assigned prefix as it begins
+	// every EGM ID it assigns (3 characters A-Z/0-9). Empty for a vendor
+	// that doesn't make GSA G2S EGMs.
+	GSAManufacturerID string `json:"gsa_manufacturer_id,omitempty"`
 }
 
-// Init creates a two-tier factory PKI in dir for vendorName. dir is
-// created if needed; Init refuses (ErrExists) if a PKI is already there.
-func Init(dir, vendorName string) error {
+// Init creates a two-tier factory PKI in dir for vendorName. A vendor of
+// GSA G2S EGMs passes its GSA manufacturer ID, which every EGM ID it
+// assigns must start with; others pass "". dir is created if needed; Init
+// refuses (ErrExists) if a PKI is already there.
+func Init(dir, vendorName, gsaManufacturerID string) error {
 	if vendorName == "" {
 		return errors.New("vendorpki: vendor name is required")
+	}
+	if gsaManufacturerID != "" && !manufacturerPattern.MatchString(gsaManufacturerID) {
+		return fmt.Errorf("vendorpki: GSA manufacturer ID %q must be the 3-character prefix of the vendor's EGM IDs (A-Z, 0-9)", gsaManufacturerID)
 	}
 	if _, err := os.Stat(filepath.Join(dir, rootCertFile)); err == nil {
 		return fmt.Errorf("%w: factory PKI in %s", ErrExists, dir)
@@ -134,7 +162,7 @@ func Init(dir, vendorName string) error {
 		return fmt.Errorf("vendorpki: issuing CA: %w", err)
 	}
 
-	info, err := json.MarshalIndent(vendorInfo{Name: vendorName}, "", "  ")
+	info, err := json.MarshalIndent(vendorInfo{Name: vendorName, GSAManufacturerID: gsaManufacturerID}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -168,6 +196,16 @@ type SignOptions struct {
 	// CommonName is the subject CN, typically the product line. Defaults
 	// to "<vendor> EGM".
 	CommonName string
+
+	// EGMID is the G2S EGM ID the line assigns this machine, for a GSA
+	// vendor (one with a GSA manufacturer ID): the vendor's prefix, '_',
+	// then the vendor's own scheme (an incrementing number, the MAC
+	// address, ...). Optional. When given it must be unique across
+	// everything this factory CA has issued; it is recorded with the
+	// issuance and shipped to operators in the device metadata, where an
+	// estd vendor with the gsa-g2s profile requires the machine's operator
+	// certificate to carry it as its CN.
+	EGMID string
 }
 
 // Errors returned by Sign for a device's certificate request.
@@ -229,6 +267,11 @@ func Sign(pkiDir string, csrDER []byte, opts SignOptions) ([]*x509.Certificate, 
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return nil, fmt.Errorf("vendorpki: parse %s: %w", vendorFile, err)
 	}
+	if opts.EGMID != "" {
+		if err := checkEGMID(opts.EGMID, info.GSAManufacturerID); err != nil {
+			return nil, err
+		}
+	}
 	issuingCert, issuingKey, err := loadCA(pkiDir, issuingCertFile, issuingKeyFile)
 	if err != nil {
 		return nil, err
@@ -239,6 +282,21 @@ func Sign(pkiDir string, csrDER []byte, opts SignOptions) ([]*x509.Certificate, 
 	if _, err := os.Stat(issuedPath); err == nil {
 		return nil, fmt.Errorf("%w: a factory certificate was already issued for serial %s", ErrExists, opts.Serial)
 	}
+	// Reserve the EGM ID before signing; O_EXCL makes the reservation the
+	// authoritative uniqueness check. Released if this serial turns out to
+	// be taken after all.
+	release := func() {}
+	if opts.EGMID != "" {
+		if release, err = reserveEGMID(pkiDir, opts.EGMID, opts.Serial); err != nil {
+			return nil, err
+		}
+	}
+	issued := false
+	defer func() {
+		if !issued {
+			release()
+		}
+	}()
 
 	cn := opts.CommonName
 	if cn == "" {
@@ -270,7 +328,66 @@ func Sign(pkiDir string, csrDER []byte, opts SignOptions) ([]*x509.Certificate, 
 	if err := writeNew(issuedPath, certPEM(cert), 0o644); err != nil {
 		return nil, err
 	}
+	issued = true
+	if opts.EGMID != "" {
+		if err := writeNew(filepath.Join(issuedDir, opts.Serial+".egmid"), []byte(opts.EGMID+"\n"), 0o644); err != nil {
+			return nil, err
+		}
+	}
 	return []*x509.Certificate{cert, issuingCert}, nil
+}
+
+// checkEGMID: a G2S unique identifier with this vendor's prefix.
+func checkEGMID(id, prefix string) error {
+	if prefix == "" {
+		return errors.New("vendorpki: this PKI has no GSA manufacturer ID, so it can't assign EGM IDs (init it with one)")
+	}
+	if !egmIDPattern.MatchString(id) {
+		return fmt.Errorf("vendorpki: EGM ID %q is not a G2S unique identifier (3 characters A-Z/0-9, '_', then 1-28 printable ASCII characters)", id)
+	}
+	if id[:3] != prefix {
+		return fmt.Errorf("vendorpki: EGM ID %q must start with this vendor's GSA manufacturer ID %q", id, prefix)
+	}
+	return nil
+}
+
+// foldEGMID: the form under which two EGM IDs are the same for uniqueness
+// (case-insensitive, insignificant spaces ignored), as X.509 name matching
+// would compare them in a certificate CN.
+func foldEGMID(id string) string {
+	return strings.ToLower(strings.Join(strings.Fields(id), " "))
+}
+
+// reserveEGMID claims id for serial in <pki>/egm-ids/, failing with
+// ErrEGMIDTaken if another machine has it. The returned func releases the
+// claim.
+func reserveEGMID(pkiDir, id, serial string) (func(), error) {
+	dir := filepath.Join(pkiDir, egmIDsDirName)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("vendorpki: create %s: %w", dir, err)
+	}
+	path := filepath.Join(dir, hex.EncodeToString([]byte(foldEGMID(id))))
+	if err := writeNew(path, []byte(serial+"\n"), 0o644); err != nil {
+		if errors.Is(err, ErrExists) || errors.Is(err, os.ErrExist) {
+			holder, _ := os.ReadFile(path)
+			return nil, fmt.Errorf("%w: %q (machine %s)", ErrEGMIDTaken, id, strings.TrimSpace(string(holder)))
+		}
+		return nil, err
+	}
+	return func() { os.Remove(path) }, nil
+}
+
+// EGMID returns the EGM ID recorded when serial's factory certificate was
+// issued, or "" if it was issued without one.
+func EGMID(pkiDir, serial string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(pkiDir, issuedDirName, serial+".egmid"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("vendorpki: read EGM ID of %s: %w", serial, err)
+	}
+	return strings.TrimSuffix(string(b), "\n"), nil
 }
 
 func checkDeviceKey(pub any) error {
