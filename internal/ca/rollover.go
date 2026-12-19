@@ -36,10 +36,11 @@ import (
 //     key and serves the new root and both links, so machines adopt the new
 //     root (CheckRollover).
 //   - Cutover: ca_cert_file is the new root. estd issues with the new key
-//     and serves the two links after it: NewWithOld lets machines that
-//     haven't adopted the new root yet still validate it, OldWithNew lets
-//     anyone validate certificates issued before the cutover
-//     (CheckCutover). The old root itself is no longer served.
+//     and serves the old root and the two links after it: NewWithOld lets
+//     machines that haven't adopted the new root yet still validate it,
+//     OldWithNew lets anyone validate certificates issued before the
+//     cutover (CheckCutover). The old root (OldWithOld) stays in /cacerts
+//     until it is retired, as RFC 7030 §4.1.3 recommends.
 
 // Rollover holds the three certificates estd adds to /cacerts during a
 // root key rollover.
@@ -47,6 +48,11 @@ type Rollover struct {
 	NewWithNew *x509.Certificate
 	NewWithOld *x509.Certificate
 	OldWithNew *x509.Certificate
+
+	// OldWithOld is the old root itself. In the prepare phase it is the
+	// current CA; after cutover it comes from config, so it can still be
+	// served and sign revocations for certificates issued under it.
+	OldWithOld *x509.Certificate
 }
 
 // Certificates returns the rollover certificates in the order estd serves
@@ -85,11 +91,15 @@ func CheckRolloverPhase(current *x509.Certificate, r *Rollover) (RolloverPhase, 
 
 // Served returns what estd adds to /cacerts after the CA backend's own
 // certificate in phase p: the new root and both links while preparing;
-// after cutover the backend already serves the new root, so only the
-// links.
+// after cutover the backend already serves the new root, so the old root
+// (if known) and both links.
 func (r *Rollover) Served(p RolloverPhase) []*x509.Certificate {
 	if p == RolloverCutover {
-		return []*x509.Certificate{r.NewWithOld, r.OldWithNew}
+		var out []*x509.Certificate
+		if r.OldWithOld != nil {
+			out = append(out, r.OldWithOld)
+		}
+		return append(out, r.NewWithOld, r.OldWithNew)
 	}
 	return r.Certificates()
 }
@@ -127,7 +137,17 @@ func CheckCutover(current *x509.Certificate, r *Rollover) error {
 	if !bytes.Equal(r.NewWithOld.RawIssuer, own.RawSubject) {
 		return fmt.Errorf("ca: rollover: NewWithOld is issued by %q, not the old root %q", r.NewWithOld.Issuer, own.Subject)
 	}
-	return checkLink("NewWithOld", r.NewWithOld, current, own)
+	if err := checkLink("NewWithOld", r.NewWithOld, current, own); err != nil {
+		return err
+	}
+	// With the old root itself, the whole set gets the prepare-phase check
+	// too: OldWithNew must carry exactly that root's name and key.
+	if r.OldWithOld != nil {
+		if err := CheckRollover(r.OldWithOld, r); err != nil {
+			return fmt.Errorf("%w (checking against the old root)", err)
+		}
+	}
+	return nil
 }
 
 // IsOldRoot reports whether c has the old root's exact subject and key,

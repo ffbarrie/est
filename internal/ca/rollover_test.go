@@ -129,11 +129,11 @@ func TestCheckRollover_Rejects(t *testing.T) {
 		r    *Rollover
 		want string
 	}{
-		"links swapped":                {&Rollover{good.NewWithNew, good.OldWithNew, good.NewWithOld}, "NewWithOld"},
-		"new root is a link":           {&Rollover{good.NewWithOld, good.NewWithOld, good.OldWithNew}, "self-signed"},
-		"new root is the old root":     {&Rollover{old, good.NewWithOld, good.OldWithNew}, "same key"},
-		"NewWithOld from another root": {&Rollover{good.NewWithNew, foreign.NewWithOld, good.OldWithNew}, "NewWithOld"},
-		"OldWithNew from another root": {&Rollover{good.NewWithNew, good.NewWithOld, foreign.OldWithNew}, "OldWithNew"},
+		"links swapped":                {&Rollover{NewWithNew: good.NewWithNew, NewWithOld: good.OldWithNew, OldWithNew: good.NewWithOld}, "NewWithOld"},
+		"new root is a link":           {&Rollover{NewWithNew: good.NewWithOld, NewWithOld: good.NewWithOld, OldWithNew: good.OldWithNew}, "self-signed"},
+		"new root is the old root":     {&Rollover{NewWithNew: old, NewWithOld: good.NewWithOld, OldWithNew: good.OldWithNew}, "same key"},
+		"NewWithOld from another root": {&Rollover{NewWithNew: good.NewWithNew, NewWithOld: foreign.NewWithOld, OldWithNew: good.OldWithNew}, "NewWithOld"},
+		"OldWithNew from another root": {&Rollover{NewWithNew: good.NewWithNew, NewWithOld: good.NewWithOld, OldWithNew: foreign.OldWithNew}, "OldWithNew"},
 		"whole set for another root":   {foreign, "NewWithOld"},
 		"missing certificate":          {&Rollover{NewWithNew: good.NewWithNew}, "required"},
 	}
@@ -253,9 +253,9 @@ func TestCheckRolloverPhase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, bad := range map[string]*Rollover{
-		"NewWithOld from another rollover": {r.NewWithNew, foreign.NewWithOld, r.OldWithNew},
-		"OldWithNew from another rollover": {r.NewWithNew, r.NewWithOld, foreign.OldWithNew},
-		"links swapped":                    {r.NewWithNew, r.OldWithNew, r.NewWithOld},
+		"NewWithOld from another rollover": {NewWithNew: r.NewWithNew, NewWithOld: foreign.NewWithOld, OldWithNew: r.OldWithNew},
+		"OldWithNew from another rollover": {NewWithNew: r.NewWithNew, NewWithOld: r.NewWithOld, OldWithNew: foreign.OldWithNew},
+		"links swapped":                    {NewWithNew: r.NewWithNew, NewWithOld: r.OldWithNew, OldWithNew: r.NewWithOld},
 	} {
 		if err := CheckCutover(r.NewWithNew, bad); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -264,4 +264,34 @@ func TestCheckRolloverPhase(t *testing.T) {
 	if err := CheckCutover(foreign.NewWithNew, r); err == nil {
 		t.Error("cutover check passed for a current CA that isn't the rollover's new root")
 	}
+}
+
+func TestCutover_WithOldRoot(t *testing.T) {
+	oldKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	old := genSelfSignedCA(t, oldKey, "Casino Root CA")
+	r, _, err := NewRollover(old, oldKey, "Casino Root CA G2", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.OldWithOld = old
+	if p, err := CheckRolloverPhase(r.NewWithNew, r); p != RolloverCutover || err != nil {
+		t.Fatalf("%v %v", p, err)
+	}
+	if got := r.Served(RolloverCutover); len(got) != 3 || !got[0].Equal(old) {
+		t.Fatalf("cutover with the old root serves %d certificates, old root first", len(got))
+	}
+	// An old root with the right name but another key is refused.
+	other := genSelfSignedCA(t, mustKey(t), "Casino Root CA")
+	r.OldWithOld = other
+	if err := CheckCutover(r.NewWithNew, r); err == nil {
+		t.Fatal("accepted an old root that OldWithNew doesn't describe")
+	}
+}
+
+func mustKey(t *testing.T) crypto.Signer {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
 }

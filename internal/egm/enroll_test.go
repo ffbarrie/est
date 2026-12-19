@@ -187,8 +187,8 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 func (f *fakeEST) setMode(m string) { f.mu.Lock(); f.mode = m; f.mu.Unlock() }
 
 // cutover switches the fake server to issuing from next, as estd does in
-// the cutover phase of a root rollover: /cacerts serves next and both
-// links, the TLS certificate comes from next with NewWithOld in its chain
+// the cutover phase of a root rollover: /cacerts serves next, the old
+// root and both links, the TLS certificate comes from next with NewWithOld in its chain
 // (if withNWO), and certificates from either root may renew.
 func (f *fakeEST) cutover(t *testing.T, next testCA, withNWO bool) {
 	t.Helper()
@@ -201,7 +201,7 @@ func (f *fakeEST) cutover(t *testing.T, next testCA, withNWO bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.issuer, f.clientRoot, f.tlsCert = &next, next.cert, tc
-	f.cacerts = []*x509.Certificate{next.cert, nwo, own}
+	f.cacerts = []*x509.Certificate{next.cert, f.op.cert, nwo, own}
 }
 
 // factoryMachine creates a machine with a factory identity from a

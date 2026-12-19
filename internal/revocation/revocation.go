@@ -18,12 +18,19 @@
 // the store and the backend's own database agree. What gets revoked, and
 // when, is decided elsewhere (internal/estapi, `estd revoke`).
 //
-// HTTP endpoints (Service.Handler):
+// Each Service covers one CA: its CRL lists, and its OCSP answers about,
+// only certificates that CA issued. During a root key rollover estd runs
+// one per root and a Publisher serves them together.
 //
-//	GET  /crl                  the current CRL, DER (application/pkix-crl)
+// HTTP endpoints (Service.Handler, Publisher.Handler):
+//
+//	GET  /crl                  the default CA's CRL, DER (application/pkix-crl)
+//	GET  /crl/<id>             the CRL of the CA with that ID (Service.ID)
 //	(OCSP endpoints answer 404 when no OCSP signer is configured)
 //	POST /ocsp                 OCSP request in the body (application/ocsp-request)
 //	GET  /ocsp/<base64 req>    OCSP request in the URL (RFC 6960 Appendix A.1)
+//
+// OCSP requests go to the service whose CA the request's CertID names.
 package revocation
 
 import (
@@ -67,6 +74,7 @@ type Service struct {
 	now          func() time.Time
 
 	mu         sync.Mutex
+	issued     map[string]bool // hex serial -> issued by this CA (it never changes)
 	crl        []byte
 	crlNumber  *big.Int
 	crlThis    time.Time
@@ -186,9 +194,20 @@ func (s *Service) OCSPEnabled() bool { return s.ocspSigner != nil }
 // number (RFC 5280 §5.2.3): the current Unix time, or the previous number
 // plus one if that is larger, so numbers keep increasing across restarts.
 func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
-	revoked, err := s.store.ListRevocations(ctx)
+	all, err := s.store.ListRevocations(ctx)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("revocation: list revocations: %w", err)
+	}
+	// Only this CA's certificates: a CRL speaks for its issuer alone.
+	revoked := all[:0:0]
+	for _, r := range all {
+		mine, err := s.issuedHere(ctx, r.Serial)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		if mine {
+			revoked = append(revoked, r)
+		}
 	}
 	sort.Slice(revoked, func(i, j int) bool { return revoked[i].Serial.Cmp(revoked[j].Serial) < 0 })
 	content := digestRevocations(revoked)
@@ -244,6 +263,46 @@ func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
 	return der, next, nil
 }
 
+// issuedHere reports whether estd's record of serial is a certificate this
+// CA issued. Revocations are recorded only for certificates estd issued,
+// so a missing record means "not ours". Results are cached: a stored
+// certificate's issuer never changes.
+func (s *Service) issuedHere(ctx context.Context, serial *big.Int) (bool, error) {
+	key := serial.Text(16)
+	s.mu.Lock()
+	mine, ok := s.issued[key]
+	s.mu.Unlock()
+	if ok {
+		return mine, nil
+	}
+	cert, err := s.store.GetCertificate(ctx, serial)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("revocation: look up %x: %w", serial, err)
+	}
+	mine = cert.CheckSignatureFrom(s.caCert) == nil
+	s.mu.Lock()
+	if s.issued == nil {
+		s.issued = map[string]bool{}
+	}
+	s.issued[key] = mine
+	s.mu.Unlock()
+	return mine, nil
+}
+
+// ID identifies this service's CA in the /crl/<id> path: the first 8 bytes
+// of the SHA-256 of its public key, in hex. Stable for the CA's lifetime.
+func (s *Service) ID() string { return CAID(s.caCert) }
+
+// CAID is the ID a Service for caCert has (see Service.ID), so estd can
+// put the CRL URL in certificates before the service exists.
+func CAID(caCert *x509.Certificate) string {
+	sum := sha256.Sum256(caCert.RawSubjectPublicKeyInfo)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
 func digestRevocations(revoked []store.RevokedCertificate) [32]byte {
 	h := sha256.New()
 	for _, r := range revoked {
@@ -283,6 +342,16 @@ func (s *Service) OCSPResponse(ctx context.Context, reqDER []byte) ([]byte, erro
 	rev, err := s.store.Revocation(ctx, req.SerialNumber)
 	if err != nil {
 		return nil, fmt.Errorf("revocation: look up %x: %w", req.SerialNumber, err)
+	}
+	if rev != nil {
+		// A serial revoked under another CA says nothing about this one's.
+		mine, err := s.issuedHere(ctx, req.SerialNumber)
+		if err != nil {
+			return nil, err
+		}
+		if !mine {
+			rev = nil
+		}
 	}
 	switch {
 	case rev != nil:
@@ -339,22 +408,88 @@ func (s *Service) issuedBy(req *ocsp.Request) bool {
 	return bytes.Equal(nameHash, req.IssuerNameHash) && bytes.Equal(keyHash, req.IssuerKeyHash)
 }
 
+// Handler serves the CRL and OCSP endpoints for this CA alone.
+func (s *Service) Handler() http.Handler { return NewPublisher(s).Handler() }
+
+// Publisher serves the CRLs and OCSP responses of several CAs from one
+// listener: during a root key rollover, the old root's and the new one's.
+type Publisher struct {
+	crlDefault *Service
+	services   []*Service
+}
+
+// NewPublisher serves crlDefault's CRL at /crl and every service's CRL at
+// /crl/<id>; OCSP requests go to the service their CertID names.
+func NewPublisher(crlDefault *Service, others ...*Service) *Publisher {
+	p := &Publisher{crlDefault: crlDefault, services: []*Service{crlDefault}}
+	for _, o := range others {
+		if o != nil && o != crlDefault {
+			p.services = append(p.services, o)
+		}
+	}
+	return p
+}
+
+// OCSPEnabled reports whether any service can sign OCSP responses.
+func (p *Publisher) OCSPEnabled() bool {
+	for _, s := range p.services {
+		if s.OCSPEnabled() {
+			return true
+		}
+	}
+	return false
+}
+
+// OCSPResponse answers reqDER with the service whose CA the request names,
+// or unauthorized if none does (or that one can't sign OCSP).
+func (p *Publisher) OCSPResponse(ctx context.Context, reqDER []byte) ([]byte, error) {
+	req, err := ocsp.ParseRequest(reqDER)
+	if err != nil {
+		return ocsp.MalformedRequestErrorResponse, nil
+	}
+	for _, s := range p.services {
+		if s.issuedBy(req) {
+			if !s.OCSPEnabled() {
+				return ocsp.UnauthorizedErrorResponse, nil
+			}
+			return s.OCSPResponse(ctx, reqDER)
+		}
+	}
+	return ocsp.UnauthorizedErrorResponse, nil
+}
+
 // Handler serves the CRL and OCSP endpoints. It routes by hand rather than
 // with http.ServeMux, whose path cleaning would redirect a GET OCSP request
 // whose base64 contains "//".
-func (s *Service) Handler() http.Handler {
+func (p *Publisher) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.EscapedPath()
+		isCRL := path == "/crl" || strings.HasPrefix(path, "/crl/")
+		isOCSP := path == "/ocsp" || strings.HasPrefix(path, "/ocsp/")
+		readCRL := r.Method == http.MethodGet || r.Method == http.MethodHead
 		switch {
-		case path == "/crl" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		case isCRL && readCRL:
+			s := p.crlDefault
+			if id, ok := strings.CutPrefix(path, "/crl/"); ok {
+				s = nil
+				for _, c := range p.services {
+					if c.ID() == id {
+						s = c
+					}
+				}
+				if s == nil {
+					http.NotFound(w, r)
+					return
+				}
+			}
 			s.handleCRL(w, r)
-		case (path == "/ocsp" || strings.HasPrefix(path, "/ocsp/")) && !s.OCSPEnabled():
+		case isOCSP && !p.OCSPEnabled():
 			http.Error(w, "OCSP is not enabled", http.StatusNotFound)
 		case path == "/ocsp" && r.Method == http.MethodPost:
-			s.handleOCSPPost(w, r)
+			p.handleOCSPPost(w, r)
 		case strings.HasPrefix(path, "/ocsp/") && r.Method == http.MethodGet:
-			s.handleOCSPGet(w, r)
-		case path == "/crl" || path == "/ocsp" || strings.HasPrefix(path, "/ocsp/"):
+			p.handleOCSPGet(w, r)
+		case isCRL || isOCSP:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		default:
 			http.NotFound(w, r)
@@ -376,7 +511,7 @@ func (s *Service) handleCRL(w http.ResponseWriter, r *http.Request) {
 	w.Write(der)
 }
 
-func (s *Service) handleOCSPPost(w http.ResponseWriter, r *http.Request) {
+func (p *Publisher) handleOCSPPost(w http.ResponseWriter, r *http.Request) {
 	if ct := r.Header.Get("Content-Type"); ct != "application/ocsp-request" {
 		http.Error(w, "Content-Type must be application/ocsp-request", http.StatusUnsupportedMediaType)
 		return
@@ -386,10 +521,10 @@ func (s *Service) handleOCSPPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	s.writeOCSP(w, r, body)
+	p.writeOCSP(w, r, body)
 }
 
-func (s *Service) handleOCSPGet(w http.ResponseWriter, r *http.Request) {
+func (p *Publisher) handleOCSPGet(w http.ResponseWriter, r *http.Request) {
 	// The request is base64 (standard alphabet) and URL-encoded; some
 	// clients also leave '+' and '/' unescaped, which the path keeps.
 	raw := strings.TrimPrefix(r.URL.EscapedPath(), "/ocsp/")
@@ -405,11 +540,11 @@ func (s *Service) handleOCSPGet(w http.ResponseWriter, r *http.Request) {
 		w.Write(ocsp.MalformedRequestErrorResponse)
 		return
 	}
-	s.writeOCSP(w, r, der)
+	p.writeOCSP(w, r, der)
 }
 
-func (s *Service) writeOCSP(w http.ResponseWriter, r *http.Request, reqDER []byte) {
-	resp, err := s.OCSPResponse(r.Context(), reqDER)
+func (p *Publisher) writeOCSP(w http.ResponseWriter, r *http.Request, reqDER []byte) {
+	resp, err := p.OCSPResponse(r.Context(), reqDER)
 	if err != nil {
 		slog.Error("revocation: OCSP", "err", err)
 		w.Header().Set("Content-Type", "application/ocsp-response")

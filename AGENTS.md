@@ -188,12 +188,17 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   (never overwrites). The phase is not configured: `ca.CheckRolloverPhase` derives it from `ca_cert_file`
   (old root = prepare, `CheckRollover`; new root = cutover, `CheckCutover`, which needs no old root cert
   because OldWithNew carries its name and key). `Rollover.Served(phase)` is what `/cacerts` appends: new
-  root + both links in prepare, the links in cutover (the backend already serves the new root; the old
-  root isn't offered). estd refuses to start on any mismatch, and also (`cmd/estd/rollover.go`) if a
+  root + both links in prepare; the old root (`OldWithOld`, from `old_ca_cert_file`, required) + both
+  links in cutover (the backend already serves the new root). estd refuses to start on any mismatch, and also (`cmd/estd/rollover.go`) if a
   server certificate issued by the new root lacks NewWithOld in its chain, or, in cutover, if
   `client_ca_files` lacks either root. Self-signed roots only; `local` and `openssl` only. After
-  cutover the revocation service signs for the new root only (OCSP says unauthorized about old-root
-  certificates); old-key CRL/OCSP and retiring the old root are future work. On the machine,
+  cutover `newCASetup` (which owns the rollover, so `estd revoke` gets it too) wraps the openssl backend
+  to route `ca.Revoker` calls by issuer to the old or new openssl CA, and the revocation listener runs a
+  `revocation.Service` per root behind a `revocation.Publisher`: `/crl` = the old root's CRL (old
+  certificates point there), `/crl/<CAID>` = the new root's (the local CA's CDP after cutover), OCSP
+  routed by the CertID's issuer. Every `Service` covers only its own CA's certificates (CRL entries and
+  "revoked" answers are filtered by issuer), and the openssl backend never revokes a certificate it
+  didn't issue. Retiring the old root is future work. On the machine,
   `egm.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
   exact subject and key are certified by a link signed by an already trusted anchor, all valid now.
   `UpdateOperatorTrust` fetches `/cacerts` authenticated with the current anchors; `Reenroll` runs it

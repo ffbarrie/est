@@ -80,14 +80,11 @@ func run(configPath string) error {
 	}
 
 	srv := estapi.NewServer(caBackend, fileStore, csrAttrsDER)
-	if cfg.CARollover != nil {
-		r, phase, err := loadRollover(cfg, cas)
-		if err != nil {
-			return err
-		}
+	if ro := cas.rollover; ro != nil {
+		r, phase := ro.r, ro.phase
 		srv.RolloverCerts = r.Served(phase)
 		if phase == ca.RolloverCutover {
-			slog.Info("CA rollover, cutover phase: issuing with the new root; /cacerts serves it with both link certificates",
+			slog.Info("CA rollover, cutover phase: issuing with the new root; /cacerts serves it with the old root and both link certificates",
 				"new_root", r.NewWithNew.Subject.String(), "new_root_sha256", fingerprint(r.NewWithNew), "old_root", r.OldWithNew.Subject.String())
 		} else {
 			slog.Info("CA rollover, prepare phase: serving the new root and link certificates from /cacerts",

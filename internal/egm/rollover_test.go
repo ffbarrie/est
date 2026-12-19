@@ -319,9 +319,10 @@ func TestCutover_MachineThatAdopted(t *testing.T) {
 	}
 }
 
-// TestCutover_CommissionedAfterwards: /cacerts now offers one root, the
-// new one. The old root isn't served, so it isn't trusted (OldWithNew
-// alone is no candidate), and the machine enrolls under the new root.
+// TestCutover_CommissionedAfterwards: /cacerts offers both roots until the
+// old one is retired. The technician confirms the new root (the published
+// fingerprint after cutover); the old one is trusted too, because the new
+// root vouches for it (OldWithNew). The machine enrolls under the new root.
 func TestCutover_CommissionedAfterwards(t *testing.T) {
 	vendor := newCA(t, nil)
 	est := newFakeEST(t, vendor)
@@ -333,14 +334,14 @@ func TestCutover_CommissionedAfterwards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cc.Candidates) != 1 || !cc.Candidates[0].Equal(next.cert) {
-		t.Fatalf("%d candidates", len(cc.Candidates))
+	if len(cc.Candidates) != 2 {
+		t.Fatalf("%d candidates, want the new and the old root", len(cc.Candidates))
 	}
 	if err := m.InstallOperatorTrust(cc, Fingerprint(next.cert)); err != nil {
 		t.Fatal(err)
 	}
-	if anchors, _ := m.OperatorTrustAnchors(); len(anchors) != 1 {
-		t.Fatalf("anchors: %d", len(anchors))
+	if anchors, _ := m.OperatorTrustAnchors(); len(anchors) != 2 || !anchors[0].Equal(next.cert) || !anchors[1].Equal(est.op.cert) {
+		t.Fatalf("anchors: %d, want the new root first, then the old", len(anchors))
 	}
 	cert, err := m.BootstrapEnroll(context.Background(), "")
 	if err != nil || cert.CheckSignatureFrom(next.cert) != nil {

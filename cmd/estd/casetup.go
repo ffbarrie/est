@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto"
 	"crypto/x509"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -22,11 +24,49 @@ type caSetup struct {
 	caCert  *x509.Certificate // nil for ejbca
 	caKey   crypto.Signer     // local backend only: estd holds the CA key
 	local   *ca.LocalCA       // local backend only
+
+	rollover *rolloverSetup // nil without ca_rollover
 }
 
-// newCASetup builds the CA backend selected by cfg (already validated).
-// Both the server and `estd revoke` use it, so they drive the same CA.
+// newCASetup builds the CA backend selected by cfg (already validated),
+// with the root key rollover applied if one is configured. Both the server
+// and `estd revoke` use it, so they drive the same CA(s).
 func newCASetup(cfg *config.Config) (*caSetup, error) {
+	cas, err := newCurrentCA(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CARollover != nil {
+		if cas.rollover, err = loadRollover(cfg, cas); err != nil {
+			return nil, err
+		}
+		if old := cas.rollover.oldOpenSSL; old != nil {
+			// After cutover, revocations of certificates the old root issued
+			// go to the old openssl CA, so its CRL includes them.
+			cas.backend = &rolloverOpenSSL{CA: cas.backend.(*opensslca.CA), old: old, oldCert: cas.rollover.r.OldWithOld}
+		}
+	}
+	return cas, nil
+}
+
+// rolloverOpenSSL is the openssl backend after a root rollover cutover: the
+// new root's CA issues, serves /cacerts and generates its CRL (embedded),
+// and revocations are routed to whichever CA issued the certificate.
+type rolloverOpenSSL struct {
+	*opensslca.CA
+	old     *opensslca.CA
+	oldCert *x509.Certificate
+}
+
+// RevokeCertificate implements ca.Revoker, routed by issuer.
+func (b *rolloverOpenSSL) RevokeCertificate(ctx context.Context, cert *x509.Certificate, reasonCode int) error {
+	if cert.CheckSignatureFrom(b.oldCert) == nil {
+		return b.old.RevokeCertificate(ctx, cert, reasonCode)
+	}
+	return b.CA.RevokeCertificate(ctx, cert, reasonCode)
+}
+
+func newCurrentCA(cfg *config.Config) (*caSetup, error) {
 	switch cfg.CABackend {
 	case "openssl":
 		caCert, err := opensslca.LoadCACertificate(cfg.CACertFile)
@@ -69,40 +109,70 @@ func newCASetup(cfg *config.Config) (*caSetup, error) {
 // the certificates it issues; with the openssl backend the CRL comes from
 // `openssl ca -gencrl`, OCSP needs a delegated responder, and the URLs
 // belong in the operator's openssl.cnf extensions section.
-func newRevocationService(cfg *config.Config, cas *caSetup, st store.Store) (*revocation.Service, error) {
+//
+// After a root rollover cutover it publishes for both roots: the old
+// root's CRL stays at /crl, where certificates issued before the cutover
+// point, and the new root's is at /crl/<id>, which the local CA puts in
+// the certificates it now issues. OCSP stays at /ocsp for both.
+func newRevocationService(cfg *config.Config, cas *caSetup, st store.Store) (*revocation.Publisher, error) {
 	r := cfg.Revocation
-	if err := revocation.CheckCA(cas.caCert); err != nil {
-		return nil, err
-	}
-	opts := revocation.Options{
-		CRLValidity:  time.Duration(r.CRLValidity),
-		OCSPValidity: time.Duration(r.OCSPValidity),
-		CASigner:     cas.caKey,
-	}
-	if gen, ok := cas.backend.(ca.CRLGenerator); ok && cas.caKey == nil {
-		opts.CRLGenerator = gen
-	}
-	if r.OCSPResponderCertFile != "" {
-		cert, key, err := ca.LoadCAKeyPair(r.OCSPResponderCertFile, r.OCSPResponderKeyFile)
-		if err != nil {
-			return nil, err
-		}
-		opts.ResponderCert, opts.ResponderSigner = cert, key
-	}
-	svc, err := revocation.New(cas.caCert, st, opts)
+	cur, err := newIssuerService(cfg, cas.caCert, cas.caKey, cas.backend, r.OCSPResponderCertFile, r.OCSPResponderKeyFile, st)
 	if err != nil {
 		return nil, err
 	}
-
 	base := strings.TrimRight(r.BaseURL, "/")
+	crlURL := base + "/crl"
+
+	pub := revocation.NewPublisher(cur)
+	if ro := cas.rollover; ro != nil && ro.phase == ca.RolloverCutover {
+		var oldGen ca.CRLGenerator
+		if ro.oldOpenSSL != nil {
+			oldGen = ro.oldOpenSSL
+		}
+		old, err := newIssuerService(cfg, ro.r.OldWithOld, ro.oldKey, oldGen, cfg.CARollover.OldOCSPResponderCertFile, cfg.CARollover.OldOCSPResponderKeyFile, st)
+		if err != nil {
+			return nil, fmt.Errorf("old root: %w", err)
+		}
+		pub = revocation.NewPublisher(old, cur)
+		crlURL = base + "/crl/" + cur.ID()
+		slog.Info("revocation: publishing for both roots of the rollover",
+			"old_root_crl", base+"/crl", "new_root_crl", crlURL, "old_root_ocsp", old.OCSPEnabled(), "new_root_ocsp", cur.OCSPEnabled())
+	}
+
 	if cas.local != nil {
-		cas.local.CRLDistributionPoints = []string{base + "/crl"}
-		if svc.OCSPEnabled() {
+		cas.local.CRLDistributionPoints = []string{crlURL}
+		if cur.OCSPEnabled() {
 			cas.local.OCSPServers = []string{base + "/ocsp"}
 		}
 	} else {
 		slog.Info("revocation: certificates get their CRL/OCSP URLs from the CA's own extension config",
-			"crl_url", base+"/crl", "ocsp_url", base+"/ocsp", "ocsp_enabled", svc.OCSPEnabled())
+			"crl_url", crlURL, "ocsp_url", base+"/ocsp", "ocsp_enabled", cur.OCSPEnabled())
 	}
-	return svc, nil
+	return pub, nil
+}
+
+// newIssuerService builds the revocation service for one CA: signed with
+// key if estd holds it, else the CRL from gen (when it's a CRLGenerator)
+// and OCSP from a delegated responder if one is configured.
+func newIssuerService(cfg *config.Config, caCert *x509.Certificate, key crypto.Signer, gen any, responderCert, responderKey string, st store.Store) (*revocation.Service, error) {
+	if err := revocation.CheckCA(caCert); err != nil {
+		return nil, err
+	}
+	r := cfg.Revocation
+	opts := revocation.Options{
+		CRLValidity:  time.Duration(r.CRLValidity),
+		OCSPValidity: time.Duration(r.OCSPValidity),
+		CASigner:     key,
+	}
+	if g, ok := gen.(ca.CRLGenerator); ok && key == nil {
+		opts.CRLGenerator = g
+	}
+	if responderCert != "" {
+		cert, k, err := ca.LoadCAKeyPair(responderCert, responderKey)
+		if err != nil {
+			return nil, err
+		}
+		opts.ResponderCert, opts.ResponderSigner = cert, k
+	}
+	return revocation.New(caCert, st, opts)
 }

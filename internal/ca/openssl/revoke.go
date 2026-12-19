@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -31,10 +32,21 @@ var crlReasonNames = map[int]string{
 // the next `openssl ca -gencrl` includes it. Revoking an already revoked
 // certificate is not an error. The certificate goes to openssl via a temp
 // file, never a CLI argument.
+//
+// A certificate this CA didn't issue is skipped, not an error: `openssl ca
+// -revoke` would record it anyway, putting another CA's serial on this
+// CA's CRL. estd hands over all of a device's earlier certificates on each
+// re-bootstrap, which after a root rollover include ones issued under an
+// older root; those belong to that root's CA (estd's store still records
+// every revocation), and failing here would block the re-bootstrap.
 func (c *CA) RevokeCertificate(ctx context.Context, cert *x509.Certificate, reasonCode int) error {
 	reason, ok := crlReasonNames[reasonCode]
 	if !ok {
 		return fmt.Errorf("openssl: unsupported revocation reason code %d", reasonCode)
+	}
+	if cert.CheckSignatureFrom(c.caCert) != nil {
+		slog.Info("openssl: not revoking a certificate this CA didn't issue", "serial", cert.SerialNumber.Text(16), "issuer", cert.Issuer.String())
+		return nil
 	}
 	f, err := os.CreateTemp("", "estd-revoke-*.pem")
 	if err != nil {

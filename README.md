@@ -90,7 +90,7 @@ field reference below.
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
-| `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file` — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
+| `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
 | `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
 
 ### CA backends
@@ -528,8 +528,9 @@ change, not a new mode:
 
 1. **Prepare** (`ca_cert_file` = the old root): estd still issues with the old key and serves the new root and both
    links. Machines adopt the new root.
-2. **Cutover** (`ca_cert_file` = the new root): estd issues with the new key and serves the new root and both links;
-   the old root is no longer offered. Machines that hadn't adopted the new root yet still can.
+2. **Cutover** (`ca_cert_file` = the new root): estd issues with the new key and serves the new root, the old root
+   and both links (RFC 7030 §4.1.3 recommends keeping the old root in `/cacerts`). Machines that hadn't adopted the
+   new root yet still can, and revocations stay published for both roots.
 
 ```bash
 estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2"] [-years 20] [-ca-key ...]
@@ -546,16 +547,22 @@ estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2
   `cRLSign`) and refuses to start otherwise; then `/cacerts` serves the current root followed by the new root and
   both links.
 - **Cutover**, once most machines have renewed (the rest are covered either way):
-  - point `ca_cert_file`/`ca_key_file` at `new-ca.crt`/`new-ca.key`, and leave `ca_rollover` as it is;
+  - point `ca_cert_file`/`ca_key_file` at `new-ca.crt`/`new-ca.key` (with `openssl`: point `openssl_ca.config_file`
+    at a new openssl CA directory for the new root), and add the old root to `ca_rollover`:
+    `old_ca_cert_file` (the old root certificate; required), plus, to keep publishing its revocations,
+    `old_ca_key_file` (local backend, required with `revocation`) or `old_openssl_config_file` (openssl backend,
+    required: revocations of pre-cutover certificates go to the old openssl CA) and optionally
+    `old_ocsp_responder_cert_file`/`old_ocsp_responder_key_file` (the old root's delegated OCSP responder);
   - add `new-ca.crt` to `client_ca_files` and **keep the old root there**: machines still holding a certificate
     issued before the cutover authenticate with it until they renew;
   - if estd's TLS certificate is reissued from the new root, **append `new-with-old.crt`** to `server_cert_file`,
     so machines that trust only the old root can still authenticate estd (and then adopt the new root);
   - publish the new root's fingerprint for commissioning, and restart estd.
 
-  estd checks the cutover too and refuses to start if the links don't match the new root, if `client_ca_files`
-  lacks either root, or if a server certificate from the new root lacks NewWithOld in its chain.
-  `/cacerts` then serves the new root, NewWithOld and OldWithNew.
+  estd checks the cutover too and refuses to start if the links don't match the new root and the old root, if an
+  old-root setting it needs is missing, if `client_ca_files` lacks either root, or if a server certificate from the
+  new root lacks NewWithOld in its chain. `/cacerts` then serves the new root, the old root, NewWithOld and
+  OldWithNew.
 
   For example, a server certificate from the new root:
 
@@ -566,10 +573,17 @@ estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2
   cat server-only.crt rollover/new-with-old.crt > server.crt
   ```
 
-- **Revocation after cutover** covers certificates issued by the new root: the CRL and OCSP responses are signed by
-  it, and OCSP answers `unauthorized` (never `good`) about old-root certificates. Certificates issued before the
-  cutover are still refused by estd itself once revoked, but their CRL/OCSP need the old key: that's
-  [future work](#future-work).
+- **Revocation after cutover** is published for both roots, each signing for its own certificates only:
+  - `/crl` stays the **old root's** CRL, because certificates issued before the cutover already point there; it's
+    signed with the old key (local) or generated by the old openssl CA. The new root's CRL is at
+    **`/crl/<id>`** (the first 16 hex digits of the SHA-256 of its public key; estd logs the URL). The local CA
+    puts that URL in every certificate it issues after cutover; with openssl, put it in the new CA's
+    `openssl.cnf` (`crlDistributionPoints`).
+  - `/ocsp` answers for both, routed by the issuer the request names: signed by the old root (or its delegated
+    responder) for old-root certificates, by the new one for the rest. Without an old responder (openssl), OCSP
+    about old-root certificates answers `unauthorized`.
+  - Revocations reach the CA that issued the certificate: with openssl, pre-cutover certificates are revoked in the
+    old openssl CA, the rest in the new one. A CA never records a certificate it didn't issue.
 
 On the machines:
 
@@ -580,7 +594,8 @@ On the machines:
 - Adopted roots are **added** to `operator/trust-anchor.pem`, after the one confirmed at commissioning; nothing is
   replaced or removed. `egm status` lists them.
 - A machine **commissioned during the prepare phase** confirms the published fingerprint as usual and also trusts the
-  other root if the confirmed one vouches for it. One **commissioned after cutover** sees only the new root.
+  other root if the confirmed one vouches for it. So does one **commissioned after cutover**, which confirms the
+  new root (the fingerprint published from then on) and also trusts the old one until it's retired.
 - After cutover, a machine that never adopted the new root still renews: it authenticates estd through NewWithOld,
   adopts the new root, and accepts its certificate from it, all in one `egm reenroll`. Nothing on the machine
   changes between the phases.
@@ -628,9 +643,10 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
 
 ## Future work
 
-- **Finishing a root rollover.** [Prepare and cutover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) are
-  done. Next: CRL/OCSP for certificates issued before the cutover, signed with the old key until the last of them
-  expires; then retiring the old root (dropping it from `client_ca_files`, `/cacerts` and the machines' anchors).
+- **Retiring the old root after a rollover.** [Prepare, cutover and old-root revocation publishing](#root-ca-key-rollover-estd-rollover-egm-cacerts-update)
+  are done. Next: retiring the old root once its last certificate has expired — dropping it from
+  `client_ca_files` and `/cacerts`, and machines dropping it from their anchors when `/cacerts` stops offering it or
+  it expires.
 - **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.
