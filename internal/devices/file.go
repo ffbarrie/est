@@ -103,7 +103,7 @@ func NewFileRegistry(sources map[string]Source) (*FileRegistry, error) {
 func (r *FileRegistry) Lookup(ctx context.Context, vendorID, serial string) (*Device, error) {
 	vf, ok := r.vendors[vendorID]
 	if !ok {
-		return nil, fmt.Errorf("devices: unknown vendor %q", vendorID)
+		return nil, fmt.Errorf("%w: %q", ErrUnknownVendor, vendorID)
 	}
 	return vf.lookup(serial)
 }

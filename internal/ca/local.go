@@ -111,8 +111,10 @@ func (l *LocalCA) CACertificates(ctx context.Context) ([]*x509.Certificate, erro
 	return []*x509.Certificate{l.cert}, nil
 }
 
-// IssueCertificate implements CABackend. Subject and SAN fields are copied
-// from the CSR; BasicConstraints, KeyUsage and ExtKeyUsage are always
+// IssueCertificate implements CABackend. The subject is copied from the CSR
+// byte for byte (RawSubject: every attribute, including those pkix.Name has
+// no field for, such as emailAddress or domainComponent, which re-encoding
+// would drop), and the SAN fields are copied too; BasicConstraints, KeyUsage and ExtKeyUsage are always
 // server-controlled and never taken from the CSR, since a client-supplied
 // CSR must not be able to request CA:true or arbitrary extended key usages.
 func (l *LocalCA) IssueCertificate(ctx context.Context, csr *x509.CertificateRequest) (*x509.Certificate, error) {
@@ -138,7 +140,7 @@ func (l *LocalCA) IssueCertificate(ctx context.Context, csr *x509.CertificateReq
 
 	template := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               csr.Subject,
+		RawSubject:            csr.RawSubject,
 		DNSNames:              csr.DNSNames,
 		EmailAddresses:        csr.EmailAddresses,
 		IPAddresses:           csr.IPAddresses,

@@ -67,6 +67,26 @@ func TestReenroll(t *testing.T) {
 	}
 }
 
+// TestReenroll_KeepsWholeSubject: a renewal asks for exactly the current
+// subject, including attributes the CA added that pkix.Name has no field
+// for (here domainComponent); re-encoding old.Subject would drop them and
+// the server would refuse the changed identity.
+func TestReenroll_KeepsWholeSubject(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	est.setMode("adds-dc")
+	m := enrolledMachine(t, est, vendor)
+	for i := 0; i < 2; i++ {
+		res, err := m.Reenroll(context.Background(), "")
+		if err != nil {
+			t.Fatalf("Reenroll %d: %v", i+1, err)
+		}
+		if len(res.Renewed.Subject.Names) != 4 {
+			t.Errorf("renewed subject %s has %d attributes, want 4", res.Renewed.Subject, len(res.Renewed.Subject.Names))
+		}
+	}
+}
+
 func TestReenroll_FailureKeepsCurrentIdentity(t *testing.T) {
 	vendor := newCA(t, nil)
 	est := newFakeEST(t, vendor)

@@ -70,6 +70,12 @@ func (d *Device) Identity() (cn string, ous []string) {
 // vendor and serial number.
 var ErrUnknownDevice = errors.New("devices: no metadata record for this vendor and serial number")
 
+// ErrUnknownVendor indicates the registry has no such vendor. At bootstrap
+// that is a configuration error (every trusted vendor has metadata); for a
+// device certificate issued earlier it means the vendor has since been
+// removed, so its devices are no longer registered.
+var ErrUnknownVendor = errors.New("devices: unknown vendor")
+
 // Registry looks up vendor-supplied device metadata. Like ca.CABackend and
 // store.Store, it is an extension seam: FileRegistry is the first
 // implementation, and a database- or API-backed one can replace it without

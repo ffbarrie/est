@@ -1,6 +1,7 @@
 package ca
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -93,6 +94,28 @@ func TestIssueCertificate_CopiesIdentity(t *testing.T) {
 	}
 	if len(cert.IPAddresses) != 1 || !cert.IPAddresses[0].Equal(net.ParseIP("192.0.2.10")) {
 		t.Errorf("IPAddresses = %v", cert.IPAddresses)
+	}
+}
+
+// TestIssueCertificate_KeepsWholeSubject: the subject is copied byte for
+// byte, including attributes pkix.Name has no field for (emailAddress,
+// domainComponent) and the requested order, which re-encoding csr.Subject
+// would drop or change — the CA must not change a client's identity.
+func TestIssueCertificate_KeepsWholeSubject(t *testing.T) {
+	localCA, _ := newTestLocalCA(t)
+	csr, _ := genCSR(t, &x509.CertificateRequest{Subject: pkix.Name{
+		CommonName: "8", OrganizationalUnit: []string{"G2S_host"},
+		ExtraNames: []pkix.AttributeTypeAndValue{
+			{Type: asn1.ObjectIdentifier{0, 9, 2342, 19200300, 100, 1, 25}, Value: "casino"},
+			{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 1}, Value: "ops@casino.test"},
+		},
+	}})
+	cert, err := localCA.IssueCertificate(context.Background(), csr)
+	if err != nil {
+		t.Fatalf("IssueCertificate: %v", err)
+	}
+	if !bytes.Equal(cert.RawSubject, csr.RawSubject) || len(cert.Subject.Names) != 4 {
+		t.Errorf("subject %s (%d attributes), want the CSR's %s", cert.Subject, len(cert.Subject.Names), csr.Subject)
 	}
 }
 
