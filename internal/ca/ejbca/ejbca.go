@@ -3,14 +3,23 @@
 // than signing in-process (ca.LocalCA) or via a local `openssl ca`
 // subprocess (internal/ca/openssl).
 //
-// Unlike those two backends, this one has not been verified against the
-// genuine product — there was no live EJBCA instance available during
-// development. The request/response shapes here are taken directly from
-// EJBCA's published OpenAPI spec (Keyfactor/ejbca-ce on GitHub) and its
-// official docs, and are covered by tests against a mock server shaped
-// the same way, but that is not a substitute for testing against a real
-// EJBCA deployment. Treat this as a verified-by-spec starting point, and
-// validate it against your own instance before relying on it.
+// Status: unlike those two backends, this one is not verified end to end.
+// The request/response shapes follow EJBCA's published OpenAPI spec
+// (Keyfactor/ejbca-ce on GitHub) and official docs, and are covered by
+// tests against a mock server shaped the same way. The mTLS-to-EJBCA design
+// was then tried against a real instance (EJBCA 9.3.7 Community,
+// keyfactor/ejbca-ce) and failed at the TLS connector: with protocol
+// configuration, CA trust and administrator role bindings confirmed
+// correct in EJBCA's own audit log, the connection is reset right after a
+// successful handshake whenever any client certificate is presented, and
+// the request never reaches the application. That points at the
+// container's two-way-TLS connector setup, not at this package; see
+// AGENTS.md for the full account. Validate against your own deployment
+// before relying on it.
+//
+// Each enrollment uses a random one-time end-entity username and password,
+// which assumes the operator's End Entity Profile allows ad hoc
+// credentials.
 package ejbca
 
 import (
