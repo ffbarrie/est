@@ -207,3 +207,61 @@ func TestNewRollover_PreservesSubjectEncoding(t *testing.T) {
 		t.Fatal("OldWithNew does not carry the old root's subject bytes")
 	}
 }
+
+func TestCheckRolloverPhase(t *testing.T) {
+	oldKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	old := genSelfSignedCA(t, oldKey, "Casino Root CA")
+	r, newKey, err := NewRollover(old, oldKey, "Casino Root CA G2", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if p, err := CheckRolloverPhase(old, r); p != RolloverPrepare || err != nil {
+		t.Fatalf("with the old root current: %v, %v", p, err)
+	}
+	if p, err := CheckRolloverPhase(r.NewWithNew, r); p != RolloverCutover || err != nil {
+		t.Fatalf("with the new root current: %v, %v", p, err)
+	}
+	if got := r.Served(RolloverPrepare); len(got) != 3 || !got[0].Equal(r.NewWithNew) {
+		t.Errorf("prepare serves %d certificates", len(got))
+	}
+	if got := r.Served(RolloverCutover); len(got) != 2 || !got[0].Equal(r.NewWithOld) || !got[1].Equal(r.OldWithNew) {
+		t.Errorf("cutover serves %d certificates", len(got))
+	}
+	if !r.IsOldRoot(old) || !r.IsOldRoot(r.OldWithNew) || r.IsOldRoot(r.NewWithNew) {
+		t.Error("IsOldRoot")
+	}
+	if !r.IsNewRoot(r.NewWithNew) || !r.IsNewRoot(r.NewWithOld) || r.IsNewRoot(old) {
+		t.Error("IsNewRoot")
+	}
+
+	// After cutover: a new-key certificate validates for a machine that
+	// trusts only the old root, via NewWithOld; an old-key certificate for
+	// one that trusts only the new root, via OldWithNew.
+	if err := verifies(leafFrom(t, r.NewWithNew, newKey), []*x509.Certificate{old}, r.Served(RolloverCutover)); err != nil {
+		t.Errorf("old-root machine, new-key certificate: %v", err)
+	}
+	if err := verifies(leafFrom(t, old, oldKey), []*x509.Certificate{r.NewWithNew}, r.Served(RolloverCutover)); err != nil {
+		t.Errorf("new-root machine, old-key certificate: %v", err)
+	}
+
+	// Another rollover's links, under the same names, are refused.
+	otherKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	otherOld := genSelfSignedCA(t, otherKey, "Casino Root CA")
+	foreign, _, err := NewRollover(otherOld, otherKey, "Casino Root CA G2", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]*Rollover{
+		"NewWithOld from another rollover": {r.NewWithNew, foreign.NewWithOld, r.OldWithNew},
+		"OldWithNew from another rollover": {r.NewWithNew, r.NewWithOld, foreign.OldWithNew},
+		"links swapped":                    {r.NewWithNew, r.OldWithNew, r.NewWithOld},
+	} {
+		if err := CheckCutover(r.NewWithNew, bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := CheckCutover(foreign.NewWithNew, r); err == nil {
+		t.Error("cutover check passed for a current CA that isn't the rollover's new root")
+	}
+}

@@ -238,3 +238,112 @@ func TestUpdateOperatorTrust_NotCommissioned(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotCommissioned", err)
 	}
 }
+
+// TestCutover_MachineThatNeverAdopted: the operator cut over before this
+// machine adopted the new root. It still trusts only the old root, yet its
+// next renewal must adopt the new root (via NewWithOld in estd's TLS chain
+// and /cacerts) and accept a certificate issued by it.
+func TestCutover_MachineThatNeverAdopted(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := enrolledMachine(t, est, vendor)
+	old := est.op
+	next := newCA(t, nil)
+	est.cutover(t, next, true)
+
+	res, err := m.Reenroll(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Reenroll after cutover: %v", err)
+	}
+	if len(res.AdoptedAnchors) != 1 || !res.AdoptedAnchors[0].Equal(next.cert) {
+		t.Fatalf("adopted %v (err %v), want the new root", res.AdoptedAnchors, res.TrustUpdateErr)
+	}
+	if res.Renewed.CheckSignatureFrom(next.cert) != nil {
+		t.Fatal("renewed certificate is not from the new root")
+	}
+	// It authenticated with its pre-cutover certificate, from the old root.
+	if peers := est.reenrollPeers; len(peers) != 1 || peers[0].CheckSignatureFrom(old.cert) != nil {
+		t.Fatal("renewal did not authenticate with the old-root certificate")
+	}
+
+	// And it renews again with the new-root certificate.
+	if _, err := m.Reenroll(context.Background(), ""); err != nil {
+		t.Fatalf("second renewal: %v", err)
+	}
+}
+
+// TestCutover_ServerChainWithoutNewWithOld shows why estd refuses to start
+// with such a TLS certificate: a machine that trusts only the old root
+// can't authenticate the server, so it can neither adopt nor renew. It
+// fails safely: nothing about its identity changes.
+func TestCutover_ServerChainWithoutNewWithOld(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := enrolledMachine(t, est, vendor)
+	before, _ := m.OperatorCertificate()
+	est.cutover(t, newCA(t, nil), false)
+
+	res, err := m.Reenroll(context.Background(), "")
+	if err == nil {
+		t.Fatal("renewal succeeded against a server the machine can't authenticate")
+	}
+	if res == nil || res.TrustUpdateErr == nil || len(res.AdoptedAnchors) != 0 {
+		t.Fatalf("result %+v", res)
+	}
+	if after, _ := m.OperatorCertificate(); !after.Equal(before) {
+		t.Fatal("operator certificate changed")
+	}
+	if anchors, _ := m.OperatorTrustAnchors(); len(anchors) != 1 {
+		t.Fatalf("anchors: %d", len(anchors))
+	}
+}
+
+// TestCutover_MachineThatAdopted needs nothing from the server chain: it
+// already trusts the new root.
+func TestCutover_MachineThatAdopted(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	m := enrolledMachine(t, est, vendor)
+	next := newCA(t, nil)
+	est.mu.Lock()
+	est.extraCACerts = []*x509.Certificate{next.cert, linkCert(t, next, est.op), linkCert(t, est.op, next)}
+	est.mu.Unlock()
+	if adopted, err := m.UpdateOperatorTrust(context.Background(), ""); err != nil || len(adopted) != 1 {
+		t.Fatalf("prepare phase: adopted %d, %v", len(adopted), err)
+	}
+
+	est.cutover(t, next, false)
+	res, err := m.Reenroll(context.Background(), "")
+	if err != nil || len(res.AdoptedAnchors) != 0 || res.Renewed.CheckSignatureFrom(next.cert) != nil {
+		t.Fatalf("renewal after cutover: %+v, %v", res, err)
+	}
+}
+
+// TestCutover_CommissionedAfterwards: /cacerts now offers one root, the
+// new one. The old root isn't served, so it isn't trusted (OldWithNew
+// alone is no candidate), and the machine enrolls under the new root.
+func TestCutover_CommissionedAfterwards(t *testing.T) {
+	vendor := newCA(t, nil)
+	est := newFakeEST(t, vendor)
+	next := newCA(t, nil)
+	est.cutover(t, next, true)
+
+	m := factoryMachine(t, vendor, "AG-000123")
+	cc, err := FetchCACertsProvisional(context.Background(), est.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cc.Candidates) != 1 || !cc.Candidates[0].Equal(next.cert) {
+		t.Fatalf("%d candidates", len(cc.Candidates))
+	}
+	if err := m.InstallOperatorTrust(cc, Fingerprint(next.cert)); err != nil {
+		t.Fatal(err)
+	}
+	if anchors, _ := m.OperatorTrustAnchors(); len(anchors) != 1 {
+		t.Fatalf("anchors: %d", len(anchors))
+	}
+	cert, err := m.BootstrapEnroll(context.Background(), "")
+	if err != nil || cert.CheckSignatureFrom(next.cert) != nil {
+		t.Fatalf("enroll after cutover: %v", err)
+	}
+}

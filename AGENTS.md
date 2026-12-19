@@ -183,12 +183,17 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   only after the response passes the same checks; a failed renewal leaves the current
   identity untouched. `egm ram-clear` erases `operator/` only, never `factory/`, and
   refuses directories without a factory serial.
-- **Root key rollover (RFC 7030 §4.1.3) is preparation only so far.** `ca.NewRollover`/`ca.CheckRollover`
-  (`internal/ca/rollover.go`) build and check NewWithNew, NewWithOld and OldWithNew; `estd rollover`
-  writes them (never overwrites) and `ca_rollover` makes estd serve them after the current root in
-  `/cacerts`, refusing to start unless they link to `ca_cert_file` exactly (raw subject bytes, keys,
-  signatures). Self-signed roots only; `local` and `openssl` only. Issuance, the TLS certificate and
-  revocation stay on the current root — cutover is future work. On the machine,
+- **Root key rollover (RFC 7030 §4.1.3): prepare and cutover phases.** `ca.NewRollover`
+  (`internal/ca/rollover.go`) builds NewWithNew, NewWithOld and OldWithNew; `estd rollover` writes them
+  (never overwrites). The phase is not configured: `ca.CheckRolloverPhase` derives it from `ca_cert_file`
+  (old root = prepare, `CheckRollover`; new root = cutover, `CheckCutover`, which needs no old root cert
+  because OldWithNew carries its name and key). `Rollover.Served(phase)` is what `/cacerts` appends: new
+  root + both links in prepare, the links in cutover (the backend already serves the new root; the old
+  root isn't offered). estd refuses to start on any mismatch, and also (`cmd/estd/rollover.go`) if a
+  server certificate issued by the new root lacks NewWithOld in its chain, or, in cutover, if
+  `client_ca_files` lacks either root. Self-signed roots only; `local` and `openssl` only. After
+  cutover the revocation service signs for the new root only (OCSP says unauthorized about old-root
+  certificates); old-key CRL/OCSP and retiring the old root are future work. On the machine,
   `egm.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
   exact subject and key are certified by a link signed by an already trusted anchor, all valid now.
   `UpdateOperatorTrust` fetches `/cacerts` authenticated with the current anchors; `Reenroll` runs it

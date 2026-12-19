@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/config"
 )
 
@@ -90,7 +91,7 @@ func TestRollover_CreatesLoadableSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := loadRollover(cfg, cas)
+	r, _, err := loadRollover(cfg, cas)
 	if err != nil {
 		t.Fatalf("loadRollover: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestLoadRollover_RefusesAnotherRootsSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadRollover(cfg, cas); err == nil || !strings.Contains(err.Error(), "NewWithOld") {
+	if _, _, err := loadRollover(cfg, cas); err == nil || !strings.Contains(err.Error(), "NewWithOld") {
 		t.Fatalf("loadRollover with another root's set = %v", err)
 	}
 	_ = dir
@@ -146,5 +147,104 @@ func TestNextGenerationName(t *testing.T) {
 		if got := nextGenerationName(in); got != want {
 			t.Errorf("nextGenerationName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// cutoverFixture runs `estd rollover` on a fresh local CA and returns the
+// config switched to the cutover phase the way the README describes, the
+// rollover directory, and the fixture directory.
+func cutoverFixture(t *testing.T) (*config.Config, string, string) {
+	t.Helper()
+	cfgPath, dir := rolloverFixture(t, "Casino Root CA")
+	out := filepath.Join(dir, "rollover")
+	if code, _, stderr := runRolloverCmd("-config", cfgPath, "-out", out); code != 0 {
+		t.Fatal(stderr)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.CARollover = &config.CARolloverConfig{
+		NewCACertFile:      filepath.Join(out, "new-ca.crt"),
+		NewWithOldCertFile: filepath.Join(out, "new-with-old.crt"),
+		OldWithNewCertFile: filepath.Join(out, "old-with-new.crt"),
+	}
+	cfg.CACertFile, cfg.CAKeyFile = filepath.Join(out, "new-ca.crt"), filepath.Join(out, "new-ca.key")
+	cfg.ClientCAFiles = []string{filepath.Join(dir, "ca.crt"), filepath.Join(out, "new-ca.crt")}
+	return cfg, out, dir
+}
+
+func loadFor(t *testing.T, cfg *config.Config) (*ca.Rollover, ca.RolloverPhase, error) {
+	t.Helper()
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cas, err := newCASetup(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loadRollover(cfg, cas)
+}
+
+func TestLoadRollover_Cutover(t *testing.T) {
+	cfg, _, _ := cutoverFixture(t)
+	r, phase, err := loadFor(t, cfg)
+	if err != nil || phase != ca.RolloverCutover {
+		t.Fatalf("phase %v, err %v", phase, err)
+	}
+	if got := r.Served(phase); len(got) != 2 {
+		t.Fatalf("cutover serves %d extra certificates, want the two links", len(got))
+	}
+}
+
+func TestLoadRollover_CutoverNeedsBothRootsInClientCAs(t *testing.T) {
+	cfg, out, dir := cutoverFixture(t)
+	cfg.ClientCAFiles = []string{filepath.Join(dir, "ca.crt")}
+	if _, _, err := loadFor(t, cfg); err == nil || !strings.Contains(err.Error(), "does not include the new root") {
+		t.Fatalf("without the new root: %v", err)
+	}
+	cfg.ClientCAFiles = []string{filepath.Join(out, "new-ca.crt")}
+	if _, _, err := loadFor(t, cfg); err == nil || !strings.Contains(err.Error(), "no longer includes the old root") {
+		t.Fatalf("without the old root: %v", err)
+	}
+}
+
+func TestLoadRollover_ServerCertFromNewRootNeedsNewWithOld(t *testing.T) {
+	for _, phase := range []string{"prepare", "cutover"} {
+		t.Run(phase, func(t *testing.T) {
+			cfg, out, dir := cutoverFixture(t)
+			if phase == "prepare" {
+				cfg.CACertFile, cfg.CAKeyFile = filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
+				cfg.ClientCAFiles = []string{filepath.Join(dir, "ca.crt")}
+			}
+			newCert, newKey, err := ca.LoadCAKeyPair(filepath.Join(out, "new-ca.crt"), filepath.Join(out, "new-ca.key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+				SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "est.casino.test"},
+				DNSNames:  []string{"est.casino.test"},
+				NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}, newCert, leafKey.Public(), newKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nwo, _ := os.ReadFile(filepath.Join(out, "new-with-old.crt"))
+			bare := filepath.Join(dir, "server-bare.crt")
+			chained := filepath.Join(dir, "server-chained.crt")
+			os.WriteFile(bare, pemBlock("CERTIFICATE", der), 0o644)
+			os.WriteFile(chained, append(pemBlock("CERTIFICATE", der), nwo...), 0o644)
+
+			cfg.ServerCertFile = bare
+			if _, _, err := loadFor(t, cfg); err == nil || !strings.Contains(err.Error(), "lacks NewWithOld") {
+				t.Fatalf("server cert from the new root without NewWithOld: %v", err)
+			}
+			cfg.ServerCertFile = chained
+			if _, p, err := loadFor(t, cfg); err != nil || p.String() != phase {
+				t.Fatalf("with NewWithOld in the chain: phase %v, err %v", p, err)
+			}
+		})
 	}
 }

@@ -29,8 +29,17 @@ import (
 //     certificates still issued under the old one.
 //
 // Rollover is the extra three. estd serves them from config (ca_rollover);
-// `estd rollover` creates them. Cutting issuance over to the new key is a
-// separate, later step.
+// `estd rollover` creates them. It runs in two phases, told apart by which
+// root ca_cert_file names:
+//
+//   - Prepare: ca_cert_file is still the old root. estd issues with the old
+//     key and serves the new root and both links, so machines adopt the new
+//     root (CheckRollover).
+//   - Cutover: ca_cert_file is the new root. estd issues with the new key
+//     and serves the two links after it: NewWithOld lets machines that
+//     haven't adopted the new root yet still validate it, OldWithNew lets
+//     anyone validate certificates issued before the cutover
+//     (CheckCutover). The old root itself is no longer served.
 
 // Rollover holds the three certificates estd adds to /cacerts during a
 // root key rollover.
@@ -44,6 +53,92 @@ type Rollover struct {
 // them after the current root: the new root, then the two links.
 func (r *Rollover) Certificates() []*x509.Certificate {
 	return []*x509.Certificate{r.NewWithNew, r.NewWithOld, r.OldWithNew}
+}
+
+// RolloverPhase is the phase a configured rollover is in.
+type RolloverPhase int
+
+const (
+	RolloverPrepare RolloverPhase = iota + 1 // still issuing with the old key
+	RolloverCutover                          // issuing with the new key
+)
+
+func (p RolloverPhase) String() string {
+	switch p {
+	case RolloverPrepare:
+		return "prepare"
+	case RolloverCutover:
+		return "cutover"
+	}
+	return "unknown"
+}
+
+// CheckRolloverPhase works out the phase from the configured current CA —
+// the new root means cutover, anything else prepare — and checks r for
+// that phase.
+func CheckRolloverPhase(current *x509.Certificate, r *Rollover) (RolloverPhase, error) {
+	if r != nil && r.NewWithNew != nil && current != nil && r.NewWithNew.Equal(current) {
+		return RolloverCutover, CheckCutover(current, r)
+	}
+	return RolloverPrepare, CheckRollover(current, r)
+}
+
+// Served returns what estd adds to /cacerts after the CA backend's own
+// certificate in phase p: the new root and both links while preparing;
+// after cutover the backend already serves the new root, so only the
+// links.
+func (r *Rollover) Served(p RolloverPhase) []*x509.Certificate {
+	if p == RolloverCutover {
+		return []*x509.Certificate{r.NewWithOld, r.OldWithNew}
+	}
+	return r.Certificates()
+}
+
+// CheckCutover verifies r against current, the new root estd now issues
+// with. The old root isn't needed: OldWithNew carries its name and key.
+// OldWithNew must be a CA certificate signed by current for a different
+// key, and NewWithOld must carry exactly current's subject and key, signed
+// by that old key.
+func CheckCutover(current *x509.Certificate, r *Rollover) error {
+	if r == nil || r.NewWithNew == nil || r.NewWithOld == nil || r.OldWithNew == nil {
+		return errors.New("ca: rollover: all three certificates are required")
+	}
+	if err := checkRoot(current, "current CA (the new root)"); err != nil {
+		return err
+	}
+	if !r.NewWithNew.Equal(current) {
+		return errors.New("ca: rollover: cutover: the current CA is not the rollover's new root")
+	}
+	own := r.OldWithNew
+	if !own.BasicConstraintsValid || !own.IsCA {
+		return errors.New("ca: rollover: OldWithNew is not a CA certificate")
+	}
+	if publicKeysEqual(own.PublicKey, current.PublicKey) {
+		return errors.New("ca: rollover: OldWithNew carries the new root's own key")
+	}
+	if err := own.CheckSignatureFrom(current); err != nil {
+		return fmt.Errorf("ca: rollover: OldWithNew is not signed by the current CA %q: %w", current.Subject, err)
+	}
+	if now := time.Now(); now.Before(own.NotBefore) || now.After(own.NotAfter) {
+		return fmt.Errorf("ca: rollover: OldWithNew is not valid now (%s to %s)", own.NotBefore.UTC(), own.NotAfter.UTC())
+	}
+	// NewWithOld: the current root's name and key, signed by the old key,
+	// which OldWithNew carries.
+	if !bytes.Equal(r.NewWithOld.RawIssuer, own.RawSubject) {
+		return fmt.Errorf("ca: rollover: NewWithOld is issued by %q, not the old root %q", r.NewWithOld.Issuer, own.Subject)
+	}
+	return checkLink("NewWithOld", r.NewWithOld, current, own)
+}
+
+// IsOldRoot reports whether c has the old root's exact subject and key,
+// as OldWithNew records them: the old root itself, or OldWithNew.
+func (r *Rollover) IsOldRoot(c *x509.Certificate) bool {
+	return bytes.Equal(c.RawSubject, r.OldWithNew.RawSubject) && publicKeysEqual(c.PublicKey, r.OldWithNew.PublicKey)
+}
+
+// IsNewRoot reports whether c has the new root's exact subject and key.
+func (r *Rollover) IsNewRoot(c *x509.Certificate) bool {
+	return bytes.Equal(c.RawSubject, r.NewWithNew.RawSubject) && publicKeysEqual(c.PublicKey, r.NewWithNew.PublicKey)
 }
 
 // NewRollover creates a new root key of the same kind as the old one, the

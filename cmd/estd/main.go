@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/config"
 	"github.com/ffbarrie/est/internal/csrattrs"
 	"github.com/ffbarrie/est/internal/estapi"
@@ -80,13 +81,18 @@ func run(configPath string) error {
 
 	srv := estapi.NewServer(caBackend, fileStore, csrAttrsDER)
 	if cfg.CARollover != nil {
-		r, err := loadRollover(cfg, cas)
+		r, phase, err := loadRollover(cfg, cas)
 		if err != nil {
 			return err
 		}
-		srv.RolloverCerts = r.Certificates()
-		slog.Info("CA rollover: serving the new root and link certificates from /cacerts",
-			"new_root", r.NewWithNew.Subject.String(), "new_root_sha256", fingerprint(r.NewWithNew))
+		srv.RolloverCerts = r.Served(phase)
+		if phase == ca.RolloverCutover {
+			slog.Info("CA rollover, cutover phase: issuing with the new root; /cacerts serves it with both link certificates",
+				"new_root", r.NewWithNew.Subject.String(), "new_root_sha256", fingerprint(r.NewWithNew), "old_root", r.OldWithNew.Subject.String())
+		} else {
+			slog.Info("CA rollover, prepare phase: serving the new root and link certificates from /cacerts",
+				"new_root", r.NewWithNew.Subject.String(), "new_root_sha256", fingerprint(r.NewWithNew))
+		}
 	}
 	if len(cfg.Vendors) > 0 {
 		srv.Vendors, srv.Devices, err = loadVendors(cfg)
