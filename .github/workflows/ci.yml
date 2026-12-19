@@ -58,6 +58,7 @@ jobs:
           - { pkg: ./internal/estapi, name: FuzzDecodeCSRBytes }
           - { pkg: ./internal/egm, name: FuzzParseCACertsBody }
           - { pkg: ./internal/egm, name: FuzzAcceptEnrollResponse }
+          - { pkg: ./internal/egm, name: FuzzFindNewAnchors }
           - { pkg: ./internal/egm, name: FuzzDecodeCertsOnly }
           - { pkg: ./internal/pkcs7, name: FuzzDecodeCertsOnly }
           - { pkg: ./internal/devices, name: FuzzParseMetadata }

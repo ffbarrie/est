@@ -24,6 +24,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "revoke" {
 		os.Exit(runRevoke(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "rollover" {
+		os.Exit(runRollover(os.Args[2:], os.Stdout, os.Stderr))
+	}
 
 	configPath := flag.String("config", "", "path to JSON config file")
 	flag.Parse()
@@ -76,6 +79,15 @@ func run(configPath string) error {
 	}
 
 	srv := estapi.NewServer(caBackend, fileStore, csrAttrsDER)
+	if cfg.CARollover != nil {
+		r, err := loadRollover(cfg, cas)
+		if err != nil {
+			return err
+		}
+		srv.RolloverCerts = r.Certificates()
+		slog.Info("CA rollover: serving the new root and link certificates from /cacerts",
+			"new_root", r.NewWithNew.Subject.String(), "new_root_sha256", fingerprint(r.NewWithNew))
+	}
 	if len(cfg.Vendors) > 0 {
 		srv.Vendors, srv.Devices, err = loadVendors(cfg)
 		if err != nil {

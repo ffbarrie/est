@@ -88,7 +88,9 @@ func estServer(t *testing.T, cert tls.Certificate, status int, contentType strin
 	return ts.URL
 }
 
-// b64 encodes like estd: base64 wrapped at 76 columns with CRLF.
+// b64 encodes base64 wrapped at 76 columns with CRLF, as estd used to:
+// RFC 8951 §3.1 asks receivers to tolerate line breaks, so egm must still
+// accept them (estd now sends a single line).
 func b64(der []byte) []byte {
 	s := base64.StdEncoding.EncodeToString(der)
 	var out strings.Builder
@@ -109,10 +111,10 @@ func TestCommissioning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchCACertsProvisional: %v", err)
 	}
-	if !cc.Anchor.Equal(op.cert) || len(cc.ServerChain) == 0 || cc.ServerHost != "127.0.0.1" {
+	if len(cc.Candidates) != 1 || !cc.Candidates[0].Equal(op.cert) || len(cc.ServerChain) == 0 || cc.ServerHost != "127.0.0.1" {
 		t.Fatalf("CACerts = %+v", cc)
 	}
-	fp := cc.Fingerprint()
+	fp := Fingerprint(cc.Candidates[0])
 	if len(fp) != 95 || strings.Count(fp, ":") != 31 || fp != strings.ToUpper(fp) {
 		t.Errorf("fingerprint %q not in openssl format", fp)
 	}
@@ -203,7 +205,7 @@ func TestCommissioning_Refusals(t *testing.T) {
 		{"not base64", 200, pkcs7CT, []byte("@@@")},
 		{"not pkcs7", 200, pkcs7CT, b64([]byte{0x30, 0x00})},
 		{"no self-signed CA", 200, pkcs7CT, b64(certsOnly(leaf))},
-		{"two roots (rollover)", 200, pkcs7CT, b64(certsOnly(op.cert, second.cert))},
+		{"three roots", 200, pkcs7CT, b64(certsOnly(op.cert, second.cert, newCA(t, nil).cert))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			url := estServer(t, op.serverCert(t), tc.status, tc.ct, tc.body)

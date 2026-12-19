@@ -38,9 +38,9 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, rollover
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
-cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, enroll, reenroll, ram-clear, status) — not part of estd
+cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, cacerts-update, enroll, reenroll, ram-clear, status) — not part of estd
 internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -169,8 +169,9 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   HTTP proxy from the environment. Commissioning (`egm cacerts`) is RFC 7030 §4.1.1
   bootstrap: a provisional, unauthenticated TLS fetch of `/cacerts`; the anchor is stored
   only after the fingerprint is confirmed **and** the server's TLS certificate verifies
-  against it for the host used. No enrollment over a provisional connection; exactly one
-  self-signed CA in `/cacerts` (no rollover yet); an installed anchor is never replaced.
+  against it for the host used. No enrollment over a provisional connection; one self-signed
+  CA in `/cacerts`, or two during a root rollover (the confirmed one is the anchor, the other is
+  trusted only if the confirmed one vouches for it); an installed anchor is never replaced.
   Bootstrap enrollment (`egm enroll`) authenticates the server with that anchor only
   (`VerifyConnection`, never system roots), presents the factory chain via
   `GetClientCertificate`, uses a separate operator key (`operator/ldevid.key`, behind
@@ -182,6 +183,17 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   only after the response passes the same checks; a failed renewal leaves the current
   identity untouched. `egm ram-clear` erases `operator/` only, never `factory/`, and
   refuses directories without a factory serial.
+- **Root key rollover (RFC 7030 §4.1.3) is preparation only so far.** `ca.NewRollover`/`ca.CheckRollover`
+  (`internal/ca/rollover.go`) build and check NewWithNew, NewWithOld and OldWithNew; `estd rollover`
+  writes them (never overwrites) and `ca_rollover` makes estd serve them after the current root in
+  `/cacerts`, refusing to start unless they link to `ca_cert_file` exactly (raw subject bytes, keys,
+  signatures). Self-signed roots only; `local` and `openssl` only. Issuance, the TLS certificate and
+  revocation stay on the current root — cutover is future work. On the machine,
+  `egm.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
+  exact subject and key are certified by a link signed by an already trusted anchor, all valid now.
+  `UpdateOperatorTrust` fetches `/cacerts` authenticated with the current anchors; `Reenroll` runs it
+  first and never fails because of it. Anchors live in `operator/trust-anchor.pem` as a bundle, the
+  commissioned one first; adoption appends, nothing removes yet.
 - **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
   own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
   `internal/devices`; the file format is the contract. Only issued serials ship, a serial

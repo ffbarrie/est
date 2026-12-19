@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -532,5 +533,27 @@ func TestValidate_Revocation(t *testing.T) {
 				t.Error("expected error, got nil")
 			}
 		})
+	}
+}
+
+func TestValidate_CARollover(t *testing.T) {
+	c, f := validLocalConfig(t)
+	c.CARollover = &CARolloverConfig{NewCACertFile: f, NewWithOldCertFile: f, OldWithNewCertFile: f}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("complete ca_rollover: %v", err)
+	}
+	c.CARollover.OldWithNewCertFile = ""
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "old_with_new_cert_file") {
+		t.Fatalf("missing file: %v", err)
+	}
+
+	e := &Config{
+		ListenAddr: ":8443", ServerCertFile: f, ServerKeyFile: f, ClientCAFiles: []string{f},
+		StoreDir: t.TempDir(), CertValidity: Duration(time.Hour),
+		CABackend: "ejbca", EJBCACA: validEJBCACAConfig(f),
+		CARollover: &CARolloverConfig{NewCACertFile: f, NewWithOldCertFile: f, OldWithNewCertFile: f},
+	}
+	if err := e.Validate(); err == nil || !strings.Contains(err.Error(), "ca_rollover") {
+		t.Fatalf("ca_rollover with ejbca: %v", err)
 	}
 }

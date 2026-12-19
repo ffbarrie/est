@@ -1,6 +1,7 @@
 package egm
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -106,7 +107,7 @@ func FuzzParseCACertsBody(f *testing.F) {
 	op, issued, _, other := fuzzCerts(f)
 	f.Add(b64(certsOnly(op.cert)))
 	f.Add([]byte(base64.StdEncoding.EncodeToString(certsOnly(issued, op.cert))))
-	f.Add(b64(certsOnly(op.cert, other.cert))) // two roots: refused
+	f.Add(b64(certsOnly(op.cert, other.cert))) // two roots: a rollover shape
 	f.Add(b64(certsOnly(issued)))              // no root: refused
 	// The fuzzer can't forge signatures, so it can't turn a real root into
 	// a self-signed non-CA certificate by mutating bytes: seed one.
@@ -120,21 +121,26 @@ func FuzzParseCACertsBody(f *testing.F) {
 	f.Add([]byte(""))
 
 	f.Fuzz(func(t *testing.T, body []byte) {
-		certs, anchor, err := parseCACertsBody(body)
+		certs, candidates, err := parseCACertsBody(body)
 		if err != nil {
 			return
 		}
-		if anchor == nil || !anchor.IsCA || !isSelfSigned(anchor) {
-			t.Fatal("accepted an anchor that is not a self-signed CA")
+		if len(candidates) == 0 || len(candidates) > 2 {
+			t.Fatalf("%d candidate anchors", len(candidates))
 		}
-		found := false
-		for _, c := range certs {
-			found = found || c.Equal(anchor)
+		for _, a := range candidates {
+			if !a.IsCA || !isSelfSigned(a) {
+				t.Fatal("offered a candidate anchor that is not a self-signed CA")
+			}
+			found := false
+			for _, c := range certs {
+				found = found || c.Equal(a)
+			}
+			if !found {
+				t.Fatal("candidate is not among the served certificates")
+			}
+			_ = Fingerprint(a)
 		}
-		if !found {
-			t.Fatal("anchor is not among the served certificates")
-		}
-		_ = Fingerprint(anchor)
 	})
 }
 
@@ -162,7 +168,7 @@ func FuzzAcceptEnrollResponse(f *testing.F) {
 		if err != nil {
 			return
 		}
-		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", op.cert)
+		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", []*x509.Certificate{op.cert})
 		if err != nil {
 			return
 		}
@@ -176,6 +182,45 @@ func FuzzAcceptEnrollResponse(f *testing.F) {
 		}
 		if len(chain) == 0 || !chain[0].Equal(got) {
 			t.Fatal("stored chain doesn't start with the accepted certificate")
+		}
+	})
+}
+
+// FuzzFindNewAnchors: a /cacerts response during a root rollover, judged
+// by the rule that decides whether the machine trusts a new operator root.
+// Whatever is adopted must be a self-signed CA it didn't already trust,
+// vouched for by a link carrying its exact subject and key, signed by the
+// current anchor.
+func FuzzFindNewAnchors(f *testing.F) {
+	old, next, attacker := newCA(f, nil), newCA(f, nil), newCA(f, nil)
+	nwo, own := linkCert(f, next, old), linkCert(f, old, next)
+	f.Add(b64(certsOnly(old.cert, next.cert, nwo, own)))
+	f.Add(b64(certsOnly(next.cert, nwo)))
+	f.Add(b64(certsOnly(next.cert, linkCert(f, next, attacker), attacker.cert)))
+	f.Add(b64(certsOnly(next.cert, renamedLink(f, next, old, "Other"))))
+	f.Add(b64(certsOnly(old.cert)))
+	f.Add([]byte("~"))
+	anchors := []*x509.Certificate{old.cert}
+
+	f.Fuzz(func(t *testing.T, body []byte) {
+		certs, err := parseCertsOnlyBody(body)
+		if err != nil {
+			return
+		}
+		for _, root := range findNewAnchors(certs, anchors, time.Now()) {
+			if !root.IsCA || !isSelfSigned(root) || root.Equal(old.cert) {
+				t.Fatalf("adopted %s: not a new self-signed CA", root.Subject)
+			}
+			vouched := false
+			for _, l := range certs {
+				if l != root && l.IsCA && bytes.Equal(l.RawSubject, root.RawSubject) &&
+					sameKey(l.PublicKey, root.PublicKey) && l.CheckSignatureFrom(old.cert) == nil {
+					vouched = true
+				}
+			}
+			if !vouched {
+				t.Fatalf("adopted %s without a link from the current anchor", root.Subject)
+			}
 		}
 	})
 }

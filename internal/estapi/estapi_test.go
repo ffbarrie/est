@@ -374,3 +374,42 @@ func TestHandleCSRAttrs_Configured(t *testing.T) {
 func newBase64Reader(der []byte) io.Reader {
 	return strings.NewReader(base64.StdEncoding.EncodeToString(der))
 }
+
+// TestHandleCACerts_Rollover: during a root rollover /cacerts serves the
+// current CA first, then the new root and both link certificates.
+func TestHandleCACerts_Rollover(t *testing.T) {
+	tc := newTestCA(t)
+	r, _, err := ca.NewRollover(tc.cert, tc.key, "Test Root CA G2", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(ca.NewLocalCA(tc.cert, tc.key, ca.RandomSerialSource{}, time.Hour), st, nil)
+	srv.RolloverCerts = r.Certificates()
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/est/cacerts", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	der, err := base64.StdEncoding.Strict().DecodeString(rec.Body.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, err := pkcs7.DecodeCertsOnly(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*x509.Certificate{tc.cert, r.NewWithNew, r.NewWithOld, r.OldWithNew}
+	if len(certs) != len(want) {
+		t.Fatalf("served %d certificates, want %d", len(certs), len(want))
+	}
+	for i := range want {
+		if !certs[i].Equal(want[i]) {
+			t.Errorf("certificate %d is %s, want %s", i, certs[i].Subject, want[i].Subject)
+		}
+	}
+}

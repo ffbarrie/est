@@ -3,6 +3,7 @@
 package estapi
 
 import (
+	"crypto/x509"
 	"net/http"
 	"sync"
 
@@ -32,6 +33,11 @@ type Server struct {
 	// factory certificate may bootstrap-enroll. Required whenever Vendors
 	// is set.
 	Devices devices.Registry
+
+	// RolloverCerts are served from /cacerts after the CA backend's own
+	// certificates during a root key rollover (RFC 7030 §4.1.3): the new
+	// root and the two link certificates. Nil outside a rollover.
+	RolloverCerts []*x509.Certificate
 
 	// deviceLocks serializes bootstrap enrollments per device (key:
 	// vendor + NUL + device serial). Zero value is ready to use.

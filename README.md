@@ -90,6 +90,7 @@ field reference below.
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
+| `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts` — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
 | `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
 
 ### CA backends
@@ -330,8 +331,10 @@ CA as its trust anchor — RFC 7030's *bootstrap distribution of CA certificates
   `/cacerts` but terminates TLS with its own certificate is refused even though the fingerprint matches.
 - On success the anchor is stored in `operator/trust-anchor.pem`, plus the full response in `operator/cacerts.pem`.
   Re-commissioning is refused; on a real machine that takes a RAM clear.
-- `/cacerts` must contain exactly one self-signed CA. Root key rollover (RFC 7030 §4.1.3) isn't supported yet.
-- `egm status` shows the operator trust anchor and its fingerprint.
+- `/cacerts` normally contains one self-signed CA. During a [root key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update)
+  it has two: both are listed, and the technician confirms the one whose fingerprint the operator published. The other
+  is trusted too only if the confirmed one vouches for it with a link certificate; more than two is refused.
+- `egm status` shows the operator trust anchors and their fingerprints.
 
 ### Bootstrap enrollment: `egm enroll`
 
@@ -508,6 +511,49 @@ Responses are a single line of base64 (RFC 8951 §3 / RFC 4648, no line breaks),
 GNU `base64 -d` accept them as they are. estd still accepts request bodies with line breaks (CRLF or LF),
 which RFC 8951 §3.1 asks receivers to tolerate.
 
+### Root CA key rollover: `estd rollover`, `egm cacerts-update`
+
+An operator root key doesn't last forever, and re-commissioning every machine on the floor to replace it isn't
+practical. RFC 7030 §4.1.3 lets `/cacerts` carry the change instead, with four certificates while it's under way:
+
+| Certificate | Subject and key of | Signed by | Lets… |
+|---|---|---|---|
+| OldWithOld | current root | current root | (what `/cacerts` always served) |
+| NewWithNew | new root | new root | — the new root itself |
+| NewWithOld | new root | current root | a machine trusting the current root learn the new one |
+| OldWithNew | current root | new root | a machine trusting only the new root validate old certificates |
+
+This is the **preparation** step: estd serves the new root and the links, machines learn the new root. Issuance,
+the server's TLS certificate and revocation stay on the current root. Cutover is [future work](#future-work).
+
+```bash
+estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2"] [-years 20] [-ca-key ...]
+```
+
+- Creates `new-ca.key` (mode 0600; it becomes the operator root at cutover) and `new-ca.crt`, `new-with-old.crt`,
+  `old-with-new.crt`, and prints the `ca_rollover` config block and both roots' fingerprints. The new key is the
+  same kind as the current one; the new root keeps the current subject with a new CommonName (default: a generation
+  suffix, `Root CA` → `Root CA G2`). Nothing is ever overwritten.
+- `local` and `openssl` backends. With `openssl`, pass `-ca-key` (the key lives in the openssl CA directory).
+  The current CA must be a **self-signed root**: rollover replaces a root key, not an intermediate's.
+- Add the printed `ca_rollover` block and restart estd. At startup estd checks that the three certificates link to
+  `ca_cert_file` exactly (subject bytes and key, signatures, validity, the new root has `cRLSign`) and refuses to
+  start otherwise; then `/cacerts` serves the current root followed by the new root and both links.
+
+On the machines:
+
+- **`egm reenroll`** checks `/cacerts` first, over a connection authenticated with the roots it already trusts, and
+  **adopts** a new root only if a link certificate signed by one of them carries that root's exact subject and key
+  (NewWithOld). No technician involved. A failed check is a warning; it never blocks the renewal.
+- **`egm cacerts-update -dir <machine>`** does the same check on its own (for machines that aren't due for renewal).
+- Adopted roots are **added** to `operator/trust-anchor.pem`, after the one confirmed at commissioning; nothing is
+  replaced or removed. `egm status` lists them.
+- A machine **commissioned during the window** confirms the published fingerprint as usual and also trusts the
+  other root if the confirmed one vouches for it.
+
+Anything else is ignored: a new root without a link, a link signed by a root the machine doesn't trust, a link for
+a different name or key, or an expired link (`internal/egm/rollover.go`, fuzzed as `FuzzFindNewAnchors`).
+
 ## Running via Docker
 
 Images are built from the [Dockerfile](Dockerfile) (multi-stage, `CGO_ENABLED=0`, a distroless
@@ -548,6 +594,9 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
 
 ## Future work
 
+- **Root rollover cutover.** [Preparation](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) is done. Next:
+  estd issues (and gets its TLS certificate) from the new root while still accepting certificates from the old one,
+  then the old root's CRL/OCSP stay signed by the old key until its last certificate expires, then machines drop it.
 - **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.

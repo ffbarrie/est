@@ -31,8 +31,10 @@ type fakeEST struct {
 	vendor testCA // vendor root the server trusts for bootstrap
 
 	mu   sync.Mutex
-	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca"
+	mode string // "", "refuse", "pending", "wrong-key", "wrong-serial", "foreign-ca", "cacerts-down"
 	hits int
+
+	extraCACerts []*x509.Certificate // served after op.cert from /cacerts (rollover)
 
 	reenrollPeers []*x509.Certificate // client certificates seen on /simplereenroll
 }
@@ -42,8 +44,15 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 	f := &fakeEST{op: newCA(t, nil), vendor: vendorRoot}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		mode, extra := f.mode, f.extraCACerts
+		f.mu.Unlock()
+		if mode == "cacerts-down" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", pkcs7CT)
-		w.Write(b64(certsOnly(f.op.cert)))
+		w.Write(b64(certsOnly(append([]*x509.Certificate{f.op.cert}, extra...)...)))
 	})
 	enroll := func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
