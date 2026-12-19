@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"time"
 )
 
 // CABackend issues certificates from CSRs and reports the CA's own
@@ -20,6 +21,33 @@ type CABackend interface {
 	// new certificate. It does not persist anything; callers are
 	// responsible for storing the result via a separate store.Store.
 	IssueCertificate(ctx context.Context, csr *x509.CertificateRequest) (*x509.Certificate, error)
+}
+
+// Revoker is implemented by CA backends whose CA keeps its own revocation
+// state (an openssl index.txt, an EJBCA database): estd calls it whenever
+// it revokes a certificate it issued — on a device re-bootstrap and for
+// `estd revoke` — after recording the revocation in its store.
+//
+// It is optional (checked with a type assertion): ca.LocalCA doesn't
+// implement it, because with the local CA estd's store *is* the CA's
+// revocation state and internal/revocation publishes it directly.
+//
+// Implementations must be idempotent: revoking an already revoked
+// certificate is not an error. estd calls the hook again for certificates
+// its store already shows as revoked, so a call that failed earlier is
+// retried and the CA catches up.
+type Revoker interface {
+	// RevokeCertificate revokes cert with an RFC 5280 §5.3.1 reason code.
+	RevokeCertificate(ctx context.Context, cert *x509.Certificate, reasonCode int) error
+}
+
+// CRLGenerator is implemented by CA backends that produce their own CRL
+// because estd doesn't hold the CA key. internal/revocation serves the
+// result instead of signing a CRL itself.
+type CRLGenerator interface {
+	// GenerateCRL returns a DER-encoded CRL with the given validity
+	// (thisUpdate to nextUpdate).
+	GenerateCRL(ctx context.Context, validity time.Duration) ([]byte, error)
 }
 
 var (

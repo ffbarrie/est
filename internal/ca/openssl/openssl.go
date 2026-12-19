@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 
 	"github.com/ffbarrie/est/internal/ca"
@@ -34,9 +35,8 @@ type CA struct {
 	extensionsSection string
 
 	// mu serializes `openssl ca` invocations from this process against the
-	// shared index.txt/serial state. This does not protect against another
-	// process touching the same CA directory concurrently — the same
-	// single-process assumption internal/store's FileStore already makes.
+	// shared index.txt/serial state; runCA also takes a file lock so that
+	// another estd process (e.g. `estd revoke`) is serialized too.
 	mu sync.Mutex
 }
 
@@ -137,10 +137,7 @@ func (c *CA) IssueCertificate(ctx context.Context, csr *x509.CertificateRequest)
 }
 
 func (c *CA) runOpenSSLCA(ctx context.Context, csrPath, certPath string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	cmd := exec.CommandContext(ctx, c.opensslPath, "ca",
+	_, err := c.runCA(ctx,
 		"-batch",
 		"-config", c.configFile,
 		"-in", csrPath,
@@ -148,11 +145,28 @@ func (c *CA) runOpenSSLCA(ctx context.Context, csrPath, certPath string) error {
 		"-notext",
 		"-extensions", c.extensionsSection,
 	)
+	return err
+}
+
+// runCA runs `openssl ca` with args, holding both the in-process mutex and
+// a cross-process lock on the CA directory: issuing (the server) and
+// revoking (the server, or `estd revoke` in another process) all rewrite
+// index.txt, which openssl itself doesn't lock.
+func (c *CA) runCA(ctx context.Context, args ...string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	unlock, err := lockFile(filepath.Join(filepath.Dir(c.configFile), ".estd-openssl.lock"))
+	if err != nil {
+		return nil, fmt.Errorf("openssl: lock CA directory: %w", err)
+	}
+	defer unlock()
+
+	cmd := exec.CommandContext(ctx, c.opensslPath, append([]string{"ca"}, args...)...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("openssl: openssl ca failed: %w: %s", err, string(output))
+		return output, fmt.Errorf("openssl: openssl ca failed: %w: %s", err, string(output))
 	}
-	return nil
+	return output, nil
 }
 
 var _ ca.CABackend = (*CA)(nil)

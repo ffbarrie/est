@@ -503,9 +503,18 @@ func TestValidate_Revocation(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("valid revocation config: %v", err)
 	}
+	c.Revocation.OCSPResponderCertFile, c.Revocation.OCSPResponderKeyFile = c.CACertFile, c.CAKeyFile
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid revocation config with responder: %v", err)
+	}
 
 	cases := map[string]func(c *Config){
-		"openssl backend":     func(c *Config) { c.CABackend = "openssl" },
+		"ejbca backend":       func(c *Config) { c.CABackend = "ejbca" },
+		"responder cert only": func(c *Config) { c.Revocation.OCSPResponderCertFile = c.CACertFile },
+		"responder key only":  func(c *Config) { c.Revocation.OCSPResponderKeyFile = c.CACertFile },
+		"missing responder": func(c *Config) {
+			c.Revocation.OCSPResponderCertFile, c.Revocation.OCSPResponderKeyFile = "/nope", "/nope"
+		},
 		"no listen addr":      func(c *Config) { c.Revocation.ListenAddr = "" },
 		"same listen addr":    func(c *Config) { c.Revocation.ListenAddr = c.ListenAddr },
 		"no base url":         func(c *Config) { c.Revocation.BaseURL = "" },

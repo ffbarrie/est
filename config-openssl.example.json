@@ -11,5 +11,12 @@
   },
 
   "store_dir": "/var/lib/estd",
-  "cert_validity": "8760h"
+  "cert_validity": "8760h",
+
+  "revocation": {
+    "listen_addr": ":8080",
+    "base_url": "http://est.casino.example:8080",
+    "ocsp_responder_cert_file": "/etc/estd/ocsp-responder.crt",
+    "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key"
+  }
 }

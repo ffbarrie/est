@@ -7,6 +7,7 @@
 #   touch /etc/estd/openssl-ca/index.txt
 #   echo "unique_subject = no" > /etc/estd/openssl-ca/index.txt.attr
 #   echo 1000 > /etc/estd/openssl-ca/serial
+#   echo 01 > /etc/estd/openssl-ca/crlnumber      # for revocation publishing (CRL)
 #
 # ...and provide your own CA certificate/key at the `certificate`/`private_key`
 # paths below (openssl req -x509 ..., or an existing CA's materials).
@@ -36,6 +37,9 @@ default_ca = est_ca
 dir             = /etc/estd/openssl-ca
 database        = $dir/index.txt
 serial          = $dir/serial
+# Needed by `openssl ca -gencrl`, which estd runs when "revocation" is
+# configured; openssl increments it on every CRL.
+crlnumber       = $dir/crlnumber
 new_certs_dir   = $dir/newcerts
 certificate     = $dir/ca.crt
 private_key     = $dir/ca.key
@@ -65,3 +69,9 @@ serialNumber           = optional
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = clientAuth
+# With "revocation" configured in estd, tell relying parties where to check
+# revocation: estd's revocation listener (its revocation.base_url). openssl,
+# not estd, builds these certificates, so these URLs live here. Drop the OCSP
+# line if no delegated OCSP responder is configured.
+#crlDistributionPoints = URI:http://est.casino.example:8080/crl
+#authorityInfoAccess = OCSP;URI:http://est.casino.example:8080/ocsp

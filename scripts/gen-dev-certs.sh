@@ -121,6 +121,7 @@ mkdir -p "$OPENSSL_CA_DIR/newcerts"
 touch "$OPENSSL_CA_DIR/index.txt"
 echo "unique_subject = no" > "$OPENSSL_CA_DIR/index.txt.attr"
 echo 1000 > "$OPENSSL_CA_DIR/serial"
+echo 01 > "$OPENSSL_CA_DIR/crlnumber"
 cp "$OUT_DIR/ca.crt" "$OPENSSL_CA_DIR/ca.crt"
 cp "$OUT_DIR/ca.key" "$OPENSSL_CA_DIR/ca.key"
 
@@ -132,6 +133,7 @@ default_ca = est_ca
 dir             = $OPENSSL_CA_DIR
 database        = \$dir/index.txt
 serial          = \$dir/serial
+crlnumber       = \$dir/crlnumber
 new_certs_dir   = \$dir/newcerts
 certificate     = \$dir/ca.crt
 private_key     = \$dir/ca.key
@@ -149,7 +151,24 @@ serialNumber = optional
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = clientAuth
+# Where relying parties check revocation: estd's revocation listener
+# (config-openssl.json "revocation"). openssl builds these certificates, so
+# the URLs are configured here rather than in estd.
+crlDistributionPoints = URI:http://localhost:8080/crl
+authorityInfoAccess = OCSP;URI:http://localhost:8080/ocsp
 EOF
+
+# A delegated OCSP responder for the openssl backend: estd never holds the
+# CA key there, so OCSP responses are signed by this certificate, which the
+# CA issues for that purpose only (EKU OCSPSigning).
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout "$OUT_DIR/ocsp-responder.key" -out "$OUT_DIR/ocsp-responder.csr" \
+  -subj "/CN=estd Dev OCSP Responder" 2>/dev/null
+openssl x509 -req -in "$OUT_DIR/ocsp-responder.csr" \
+  -CA "$OUT_DIR/ca.crt" -CAkey "$OUT_DIR/ca.key" -CAcreateserial \
+  -out "$OUT_DIR/ocsp-responder.crt" -days 365 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=OCSPSigning\nnoCheck=ignored") 2>/dev/null
+rm -f "$OUT_DIR/ocsp-responder.csr"
 
 cat > "$OUT_DIR/config-openssl.json" <<EOF
 {
@@ -163,6 +182,12 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
   "ca_backend": "openssl",
   "openssl_ca": {
     "config_file": "/etc/estd/openssl-ca/openssl.cnf"
+  },
+  "revocation": {
+    "listen_addr": "0.0.0.0:8080",
+    "base_url": "http://localhost:8080",
+    "ocsp_responder_cert_file": "/etc/estd/ocsp-responder.crt",
+    "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key"
   },
   $VENDORS_JSON
 }

@@ -3,14 +3,25 @@
 // CA — can see them: a signed CRL (RFC 5280) and an OCSP responder
 // (RFC 6960), served over plain HTTP.
 //
-// It works with the local CA backend, where estd holds the CA key and so
-// signs CRLs and OCSP responses itself ("direct" signing: the CA is also
-// the OCSP responder). The revocation records come from store.Store; what
-// gets revoked, and when, is decided elsewhere (see internal/estapi).
+// Who signs depends on the CA backend:
+//
+//   - local backend: estd holds the CA key, so it signs the CRL itself and
+//     signs OCSP responses directly as the CA (or with a delegated
+//     responder, if one is configured);
+//   - openssl backend: estd never holds the CA key, so the CRL comes from
+//     the backend (CRLGenerator: `openssl ca -gencrl`), and OCSP is signed
+//     by a delegated responder certificate the CA issued for that purpose
+//     (RFC 6960 §4.2.2.2, id-kp-OCSPSigning). Without one, OCSP is off.
+//
+// OCSP statuses come from estd's store (store.Store); every revocation
+// goes through estd, which also passes it to the backend (ca.Revoker), so
+// the store and the backend's own database agree. What gets revoked, and
+// when, is decided elsewhere (internal/estapi, `estd revoke`).
 //
 // HTTP endpoints (Service.Handler):
 //
 //	GET  /crl                  the current CRL, DER (application/pkix-crl)
+//	(OCSP endpoints answer 404 when no OCSP signer is configured)
 //	POST /ocsp                 OCSP request in the body (application/ocsp-request)
 //	GET  /ocsp/<base64 req>    OCSP request in the URL (RFC 6960 Appendix A.1)
 package revocation
@@ -44,9 +55,12 @@ import (
 
 // Service builds CRLs and OCSP responses for one CA.
 type Service struct {
-	caCert *x509.Certificate
-	signer crypto.Signer
-	store  store.Store
+	caCert       *x509.Certificate
+	caSigner     crypto.Signer // nil with the openssl backend
+	crlGenerator CRLGenerator  // nil: sign the CRL with caSigner
+	ocspCert     *x509.Certificate
+	ocspSigner   crypto.Signer // nil: OCSP disabled
+	store        store.Store
 
 	crlValidity  time.Duration
 	ocspValidity time.Duration
@@ -60,8 +74,28 @@ type Service struct {
 	crlContent [32]byte // digest of the revocation set the cached CRL was built from
 }
 
+// CRLGenerator produces a CRL for a CA whose key estd doesn't hold
+// (implemented by the openssl backend; see ca.CRLGenerator).
+type CRLGenerator interface {
+	GenerateCRL(ctx context.Context, validity time.Duration) ([]byte, error)
+}
+
 // Options configures a Service.
 type Options struct {
+	// CASigner is the CA's private key, when estd holds it (local
+	// backend): it signs the CRL unless CRLGenerator is set, and OCSP
+	// responses unless a delegated responder is set.
+	CASigner crypto.Signer
+
+	// CRLGenerator, when set, produces the CRL instead of CASigner.
+	CRLGenerator CRLGenerator
+
+	// ResponderCert and ResponderSigner configure a delegated OCSP
+	// responder: a certificate issued by the CA with the id-kp-OCSPSigning
+	// extended key usage, and its key. Both or neither.
+	ResponderCert   *x509.Certificate
+	ResponderSigner crypto.Signer
+
 	// CRLValidity is the gap between a CRL's thisUpdate and nextUpdate.
 	// A fresh CRL is built when the revocation set changes, or once half
 	// of this has elapsed. Defaults to 24h.
@@ -86,20 +120,64 @@ func CheckCA(caCert *x509.Certificate) error {
 	return nil
 }
 
-// New returns a Service that signs with the CA's own key.
-func New(caCert *x509.Certificate, signer crypto.Signer, st store.Store, opts Options) *Service {
+// New returns a Service for caCert. It needs a way to produce the CRL
+// (opts.CRLGenerator or opts.CASigner); OCSP is signed by the delegated
+// responder if configured, else by opts.CASigner, and is off if neither is
+// available.
+func New(caCert *x509.Certificate, st store.Store, opts Options) (*Service, error) {
 	if opts.CRLValidity <= 0 {
 		opts.CRLValidity = 24 * time.Hour
 	}
 	if opts.OCSPValidity <= 0 {
 		opts.OCSPValidity = time.Hour
 	}
-	return &Service{
-		caCert: caCert, signer: signer, store: st,
+	if opts.CRLGenerator == nil && opts.CASigner == nil {
+		return nil, errors.New("revocation: need the CA key or a CRL generator to publish a CRL")
+	}
+	s := &Service{
+		caCert: caCert, caSigner: opts.CASigner, crlGenerator: opts.CRLGenerator, store: st,
 		crlValidity: opts.CRLValidity, ocspValidity: opts.OCSPValidity,
 		now: time.Now,
 	}
+	switch {
+	case (opts.ResponderCert == nil) != (opts.ResponderSigner == nil):
+		return nil, errors.New("revocation: OCSP responder certificate and key must be given together")
+	case opts.ResponderCert != nil:
+		if err := CheckResponder(caCert, opts.ResponderCert, opts.ResponderSigner); err != nil {
+			return nil, err
+		}
+		s.ocspCert, s.ocspSigner = opts.ResponderCert, opts.ResponderSigner
+	case opts.CASigner != nil:
+		s.ocspCert, s.ocspSigner = caCert, opts.CASigner
+	}
+	return s, nil
 }
+
+// CheckResponder verifies a delegated OCSP responder (RFC 6960 §4.2.2.2):
+// issued by the CA, with the id-kp-OCSPSigning extended key usage, and
+// signer holding its private key.
+func CheckResponder(caCert, responder *x509.Certificate, signer crypto.Signer) error {
+	if err := responder.CheckSignatureFrom(caCert); err != nil {
+		return fmt.Errorf("revocation: OCSP responder certificate is not issued by the CA: %w", err)
+	}
+	hasOCSP := false
+	for _, u := range responder.ExtKeyUsage {
+		if u == x509.ExtKeyUsageOCSPSigning {
+			hasOCSP = true
+		}
+	}
+	if !hasOCSP {
+		return errors.New("revocation: OCSP responder certificate lacks the OCSPSigning extended key usage")
+	}
+	pub, ok := responder.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(signer.Public()) {
+		return errors.New("revocation: OCSP responder key does not match its certificate")
+	}
+	return nil
+}
+
+// OCSPEnabled reports whether the service can sign OCSP responses.
+func (s *Service) OCSPEnabled() bool { return s.ocspSigner != nil }
 
 // CRL returns the current DER-encoded CRL and its nextUpdate.
 //
@@ -122,6 +200,21 @@ func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
 		return s.crl, s.crlNext, nil
 	}
 
+	if s.crlGenerator != nil {
+		// The backend's CA numbers and signs the CRL itself.
+		der, err := s.crlGenerator.GenerateCRL(ctx, s.crlValidity)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("revocation: generate CRL: %w", err)
+		}
+		crl, err := x509.ParseRevocationList(der)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("revocation: parse generated CRL: %w", err)
+		}
+		s.crl, s.crlNumber, s.crlThis, s.crlNext, s.crlContent = der, crl.Number, crl.ThisUpdate, crl.NextUpdate, content
+		slog.Info("revocation: published CRL", "number", crl.Number, "entries", len(crl.RevokedCertificateEntries), "next_update", crl.NextUpdate)
+		return der, crl.NextUpdate, nil
+	}
+
 	number := big.NewInt(now.Unix())
 	if s.crlNumber != nil && number.Cmp(s.crlNumber) <= 0 {
 		number = new(big.Int).Add(s.crlNumber, big.NewInt(1))
@@ -142,7 +235,7 @@ func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
 		ThisUpdate:                this,
 		NextUpdate:                next,
 		RevokedCertificateEntries: entries,
-	}, s.caCert, s.signer)
+	}, s.caCert, s.caSigner)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("revocation: create CRL: %w", err)
 	}
@@ -207,7 +300,16 @@ func (s *Service) OCSPResponse(ctx context.Context, reqDER []byte) ([]byte, erro
 			tmpl.Status = ocsp.Good
 		}
 	}
-	der, err := ocsp.CreateResponse(s.caCert, s.caCert, tmpl, s.signer)
+	if s.ocspSigner == nil {
+		return nil, errors.New("revocation: OCSP is not enabled")
+	}
+	if !s.ocspCert.Equal(s.caCert) {
+		// A delegated responder's certificate must travel in the response
+		// (RFC 6960 §4.2.2.2): relying parties check it was issued by the
+		// CA for OCSP signing, then verify the signature with it.
+		tmpl.Certificate = s.ocspCert
+	}
+	der, err := ocsp.CreateResponse(s.caCert, s.ocspCert, tmpl, s.ocspSigner)
 	if err != nil {
 		return nil, fmt.Errorf("revocation: create OCSP response: %w", err)
 	}
@@ -246,6 +348,8 @@ func (s *Service) Handler() http.Handler {
 		switch {
 		case path == "/crl" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			s.handleCRL(w, r)
+		case (path == "/ocsp" || strings.HasPrefix(path, "/ocsp/")) && !s.OCSPEnabled():
+			http.Error(w, "OCSP is not enabled", http.StatusNotFound)
 		case path == "/ocsp" && r.Method == http.MethodPost:
 			s.handleOCSPPost(w, r)
 		case strings.HasPrefix(path, "/ocsp/") && r.Method == http.MethodGet:

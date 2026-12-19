@@ -5,6 +5,9 @@ import (
 	"crypto"
 	"crypto/x509"
 	"errors"
+
+	"github.com/ffbarrie/est/internal/ca"
+	"github.com/ffbarrie/est/internal/store"
 	"math/big"
 	"net/http"
 	"sync"
@@ -177,4 +180,65 @@ func TestEnrollStoreErrorsAre500(t *testing.T) {
 			}
 		}
 	})
+}
+
+// revokingCA is a CA backend that keeps its own revocation state, like the
+// openssl backend: it records what estd passes to the ca.Revoker hook.
+type revokingCA struct {
+	ca.CABackend
+	mu      sync.Mutex
+	revoked map[string]int // serial hex -> reason
+	failing bool
+}
+
+func (r *revokingCA) RevokeCertificate(ctx context.Context, cert *x509.Certificate, reason int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failing {
+		return errors.New("CA database unavailable")
+	}
+	r.revoked[cert.SerialNumber.Text(16)] = reason
+	return nil
+}
+
+func TestRebootstrap_CallsBackendRevoker(t *testing.T) {
+	backend := &revokingCA{revoked: map[string]int{}}
+	f := newVendorTestServerFull(t, true, nil, func(c ca.CABackend) ca.CABackend {
+		backend.CABackend = c
+		return backend
+	})
+	fc, fk := f.acme.issueFactoryCert(t, "AG-000123")
+	op1, key1 := f.bootstrap(t, fc, fk, "AG-000123")
+	csr, _ := deviceCSR(t, "egm-AG-000123", "AG-000123")
+	if status, _ := f.post(t, "simplereenroll", op1, key1, csr); status != http.StatusOK {
+		t.Fatalf("renewal: %d", status)
+	}
+	if len(backend.revoked) != 0 {
+		t.Fatalf("backend revoked %v before any re-bootstrap", backend.revoked)
+	}
+
+	// The backend is down during the re-bootstrap: estd fails the request
+	// rather than leave the CA's own revocation state behind its store.
+	backend.failing = true
+	csr2, _ := deviceCSR(t, "egm-AG-000123", "AG-000123")
+	if status, _ := f.post(t, "simpleenroll", fc, fk, csr2); status != http.StatusInternalServerError {
+		t.Fatalf("re-bootstrap with failing backend: %d, want 500", status)
+	}
+
+	// The machine retries: the earlier certificates (already revoked in
+	// estd's store by the failed attempt) reach the backend now.
+	backend.failing = false
+	f.bootstrap(t, fc, fk, "AG-000123")
+	serials, _ := f.store.CertificatesForDevice(context.Background(), "acme", "AG-000123")
+	if len(serials) != 4 { // bootstrap, renewal, failed attempt's cert, retry's cert
+		t.Fatalf("device certificates = %d, want 4", len(serials))
+	}
+	for _, s := range serials[:3] {
+		if reason, ok := backend.revoked[s.Text(16)]; !ok || reason != store.ReasonSuperseded {
+			t.Errorf("backend: %s revoked=%v reason=%d, want superseded", s.Text(16), ok, reason)
+		}
+	}
+	if _, ok := backend.revoked[serials[3].Text(16)]; ok {
+		t.Error("backend revoked the new certificate")
+	}
 }

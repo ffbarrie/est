@@ -6,24 +6,17 @@ package main
 
 import (
 	"context"
-	"crypto"
-	"crypto/x509"
 	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/ffbarrie/est/internal/ca"
-	ejbcaca "github.com/ffbarrie/est/internal/ca/ejbca"
-	opensslca "github.com/ffbarrie/est/internal/ca/openssl"
 	"github.com/ffbarrie/est/internal/config"
 	"github.com/ffbarrie/est/internal/csrattrs"
 	"github.com/ffbarrie/est/internal/estapi"
-	"github.com/ffbarrie/est/internal/revocation"
 	"github.com/ffbarrie/est/internal/store"
 )
 
@@ -55,41 +48,11 @@ func run(configPath string) error {
 		return err
 	}
 
-	var caBackend ca.CABackend
-	var localCA *ca.LocalCA
-	var localCert *x509.Certificate
-	var localKey crypto.Signer
-	switch cfg.CABackend {
-	case "openssl":
-		caCert, err := opensslca.LoadCACertificate(cfg.CACertFile)
-		if err != nil {
-			return err
-		}
-		caBackend = opensslca.NewCA(cfg.OpenSSLCA.OpenSSLPath, cfg.OpenSSLCA.ConfigFile, caCert, cfg.OpenSSLCA.ExtensionsSection)
-	case "ejbca":
-		e := cfg.EJBCACA
-		caBackend, err = ejbcaca.NewCA(ejbcaca.Options{
-			BaseURL:                e.BaseURL,
-			ClientCertFile:         e.ClientCertFile,
-			ClientKeyFile:          e.ClientKeyFile,
-			ServerCAFile:           e.ServerCAFile,
-			CAName:                 e.CAName,
-			CASubjectDN:            e.CASubjectDN,
-			CertificateProfileName: e.CertificateProfileName,
-			EndEntityProfileName:   e.EndEntityProfileName,
-		})
-		if err != nil {
-			return err
-		}
-	default: // "local", normalized by cfg.Validate
-		caCert, caKey, err := ca.LoadCAKeyPair(cfg.CACertFile, cfg.CAKeyFile)
-		if err != nil {
-			return err
-		}
-		localCA = ca.NewLocalCA(caCert, caKey, ca.RandomSerialSource{}, time.Duration(cfg.CertValidity))
-		localCert, localKey = caCert, caKey
-		caBackend = localCA
+	cas, err := newCASetup(cfg)
+	if err != nil {
+		return err
 	}
+	caBackend := cas.backend
 
 	fileStore, err := store.NewFileStore(cfg.StoreDir)
 	if err != nil {
@@ -130,16 +93,10 @@ func run(configPath string) error {
 	// (local backend only; enforced by cfg.Validate).
 	var revServer *http.Server
 	if r := cfg.Revocation; r != nil {
-		if err := revocation.CheckCA(localCert); err != nil {
+		svc, err := newRevocationService(cfg, cas, fileStore)
+		if err != nil {
 			return err
 		}
-		base := strings.TrimRight(r.BaseURL, "/")
-		localCA.CRLDistributionPoints = []string{base + "/crl"}
-		localCA.OCSPServers = []string{base + "/ocsp"}
-		svc := revocation.New(localCert, localKey, fileStore, revocation.Options{
-			CRLValidity:  time.Duration(r.CRLValidity),
-			OCSPValidity: time.Duration(r.OCSPValidity),
-		})
 		revServer = &http.Server{
 			Addr:              r.ListenAddr,
 			Handler:           svc.Handler(),
