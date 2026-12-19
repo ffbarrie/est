@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-var vendorIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+var (
+	vendorIDPattern        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	gsaManufacturerPattern = regexp.MustCompile(`^[A-Z0-9]{3}$`)
+)
 
 // Duration wraps time.Duration so it can be read from and written to JSON
 // as a string (e.g. "8760h") via encoding/json, without a third-party
@@ -60,6 +63,15 @@ type Config struct {
 
 	// CAKeyFile is only read/required when CABackend is "local".
 	CAKeyFile string `json:"ca_key_file,omitempty"`
+
+	// IssuedExtKeyUsage is the extended key usage of every certificate the
+	// local CA issues: "clientAuth" and/or "serverAuth" (default
+	// ["clientAuth"]). Devices that are also TLS servers — GSA G2S EGMs,
+	// which their hosts call — need both (GSA Network & Security
+	// Specification v2.1 §2.5). The openssl backend takes it from its
+	// openssl.cnf extensions section instead; EJBCA from its certificate
+	// profile.
+	IssuedExtKeyUsage []string `json:"issued_ext_key_usage,omitempty"`
 
 	// OpenSSLCA configures the openssl-backed CABackend. Required when
 	// CABackend is "openssl"; ignored otherwise.
@@ -167,6 +179,19 @@ type VendorConfig struct {
 
 	// Name is a human-readable name, for logs and documentation only.
 	Name string `json:"name,omitempty"`
+
+	// IdentityProfile decides the identity this vendor's devices get at
+	// bootstrap: "generic" (default) — CN = the device record's
+	// common_name, or its serial number, and no OU; or "gsa-g2s" — GSA
+	// G2S EGMs, CN = the record's egm_id, OU = G2S_egm (GSA Network &
+	// Security Specification v2.1 §2.6.4).
+	IdentityProfile string `json:"identity_profile,omitempty"`
+
+	// GSAManufacturerID is the vendor's GSA-assigned manufacturer prefix
+	// exactly as it begins the vendor's EGM IDs: three characters A-Z/0-9
+	// (e.g. "ACM" in "ACM_000123"). Required with the gsa-g2s profile, and
+	// unique across such vendors; not used otherwise.
+	GSAManufacturerID string `json:"gsa_manufacturer_id,omitempty"`
 
 	// TrustAnchorFiles are PEM bundles of the CA certificate(s) that issue
 	// this vendor's factory certificates. Trust in them is scoped: a
@@ -436,7 +461,22 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	seenEKU := map[string]bool{}
+	for _, u := range c.IssuedExtKeyUsage {
+		if u != "clientAuth" && u != "serverAuth" {
+			return fmt.Errorf("config: issued_ext_key_usage %q: must be \"clientAuth\" or \"serverAuth\"", u)
+		}
+		if seenEKU[u] {
+			return fmt.Errorf("config: issued_ext_key_usage lists %q twice", u)
+		}
+		seenEKU[u] = true
+	}
+	if len(c.IssuedExtKeyUsage) > 0 && c.CABackend != "local" {
+		return fmt.Errorf("config: issued_ext_key_usage applies to the local CA; with %q set it in the CA's own profile", c.CABackend)
+	}
+
 	vendorIDs := make(map[string]bool, len(c.Vendors))
+	gsaIDs := make(map[string]string, len(c.Vendors))
 	for i, v := range c.Vendors {
 		if !vendorIDPattern.MatchString(v.ID) {
 			return fmt.Errorf("config: vendors[%d].id %q must be lowercase letters, digits and hyphens, starting with a letter or digit", i, v.ID)
@@ -445,6 +485,22 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate vendor id %q", v.ID)
 		}
 		vendorIDs[v.ID] = true
+		switch v.IdentityProfile {
+		case "", "generic":
+			if v.GSAManufacturerID != "" {
+				return fmt.Errorf("config: vendors[%q].gsa_manufacturer_id is only used with \"identity_profile\": \"gsa-g2s\"", v.ID)
+			}
+		case "gsa-g2s":
+			if !gsaManufacturerPattern.MatchString(v.GSAManufacturerID) {
+				return fmt.Errorf("config: vendors[%q].gsa_manufacturer_id %q must be the 3-character prefix of its EGM IDs (A-Z, 0-9)", v.ID, v.GSAManufacturerID)
+			}
+			if other, dup := gsaIDs[v.GSAManufacturerID]; dup {
+				return fmt.Errorf("config: vendors %q and %q have the same gsa_manufacturer_id %q", other, v.ID, v.GSAManufacturerID)
+			}
+			gsaIDs[v.GSAManufacturerID] = v.ID
+		default:
+			return fmt.Errorf("config: vendors[%q].identity_profile %q must be \"generic\" or \"gsa-g2s\"", v.ID, v.IdentityProfile)
+		}
 		if len(v.TrustAnchorFiles) == 0 {
 			return fmt.Errorf("config: vendors[%q].trust_anchor_files must contain at least one CA bundle", v.ID)
 		}

@@ -52,10 +52,16 @@ func certsOnly(certs ...*x509.Certificate) []byte {
 // serverCert issues a TLS server certificate for 127.0.0.1/localhost.
 func (ca testCA) serverCert(t *testing.T) tls.Certificate {
 	t.Helper()
+	return ca.serverCertOU(t, nil)
+}
+
+// serverCertOU is serverCert with the given subject OUs.
+func (ca testCA) serverCertOU(t *testing.T, ou []string) tls.Certificate {
+	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: "est.casino.test"},
+		Subject:      pkix.Name{CommonName: "est.casino.test", OrganizationalUnit: ou},
 		DNSNames:     []string{"localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		NotBefore:    time.Now().Add(-time.Hour),

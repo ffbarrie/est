@@ -95,7 +95,7 @@ func TestFactoryFlow(t *testing.T) {
 	issuing := newCA(t, &root)
 	m := Open(filepath.Join(t.TempDir(), "egm"))
 
-	csrPEM, err := m.FactoryCSR("AG-000123")
+	csrPEM, err := m.FactoryCSR("AG-000123", "TST_"+"AG-000123")
 	if err != nil {
 		t.Fatalf("FactoryCSR: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestFactoryFlow(t *testing.T) {
 	}
 
 	// The factory identity is permanent.
-	if _, err := m.FactoryCSR("AG-000123"); !errors.Is(err, ErrExists) {
+	if _, err := m.FactoryCSR("AG-000123", "TST_"+"AG-000123"); !errors.Is(err, ErrExists) {
 		t.Errorf("second FactoryCSR err = %v, want ErrExists", err)
 	}
 	if err := m.InstallFactoryCert(chain, nil); !errors.Is(err, ErrExists) {
@@ -200,7 +200,7 @@ func TestInstallFactoryCert_Rejections(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := Open(t.TempDir())
-			csrPEM, err := m.FactoryCSR("AG-1")
+			csrPEM, err := m.FactoryCSR("AG-1", "TST_"+"AG-1")
 			if err != nil {
 				t.Fatalf("FactoryCSR: %v", err)
 			}
@@ -220,7 +220,7 @@ func TestInstallFactoryCert_Rejections(t *testing.T) {
 
 func TestFactoryCSR_Errors(t *testing.T) {
 	for _, serial := range []string{"", "../x", "a b", "-x"} {
-		if _, err := Open(t.TempDir()).FactoryCSR(serial); err == nil {
+		if _, err := Open(t.TempDir()).FactoryCSR(serial, "TST_"+serial); err == nil {
 			t.Errorf("serial %q: expected error", serial)
 		}
 	}

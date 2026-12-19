@@ -68,10 +68,13 @@ VENDORCA="$TOOLS_DIR/vendorca"
 EGM="$TOOLS_DIR/egm"
 
 mkdir -p "$OUT_DIR/vendors" "$OUT_DIR/machines"
-"$VENDORCA" init -dir "$OUT_DIR/vendor-pki/acme" -vendor "Acme Gaming" >/dev/null
+# "ACM" is the dev vendor's GSA manufacturer ID; each machine's EGM ID is
+# ACM_ plus its serial digits (a vendor may use any scheme after the prefix).
+"$VENDORCA" init -dir "$OUT_DIR/vendor-pki/acme" -vendor "Acme Gaming" -gsa-id ACM >/dev/null
 for serial in AG-000123 AG-999999; do
-  "$EGM" factory-csr -dir "$OUT_DIR/machines/$serial" -serial "$serial" -out "$TOOLS_DIR/$serial.csr" >/dev/null
-  "$VENDORCA" sign -dir "$OUT_DIR/vendor-pki/acme" -csr "$TOOLS_DIR/$serial.csr" -serial "$serial" \
+  egm_id="ACM_${serial#AG-}"
+  "$EGM" factory-csr -dir "$OUT_DIR/machines/$serial" -serial "$serial" -egm-id "$egm_id" -out "$TOOLS_DIR/$serial.csr" >/dev/null
+  "$VENDORCA" sign -dir "$OUT_DIR/vendor-pki/acme" -csr "$TOOLS_DIR/$serial.csr" -serial "$serial" -egm-id "$egm_id" \
     -cn "Phoenix 27" -out "$TOOLS_DIR/$serial-chain.pem" >/dev/null
   "$EGM" factory-install -dir "$OUT_DIR/machines/$serial" -chain "$TOOLS_DIR/$serial-chain.pem" \
     -root "$OUT_DIR/vendor-pki/acme/root.crt" >/dev/null
@@ -87,6 +90,8 @@ VENDORS_JSON='"vendors": [
     {
       "id": "acme",
       "name": "Acme Gaming",
+      "identity_profile": "gsa-g2s",
+      "gsa_manufacturer_id": "ACM",
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     }
@@ -100,6 +105,7 @@ cat > "$OUT_DIR/config.json" <<EOF
   "client_ca_files": ["/etc/estd/ca.crt"],
   "ca_cert_file": "/etc/estd/ca.crt",
   "ca_key_file": "/etc/estd/ca.key",
+  "issued_ext_key_usage": ["clientAuth", "serverAuth"],
   "store_dir": "/var/lib/estd",
   "cert_validity": "8760h",
   "revocation": {
@@ -144,13 +150,18 @@ copy_extensions = copy
 x509_extensions = est_extensions
 
 [est_policy]
-commonName   = supplied
-serialNumber = optional
+# The dev vendor's machines are GSA G2S EGMs ("identity_profile":
+# "gsa-g2s"): CN=<EGM ID>, OU=G2S_egm, plus the device serialNumber; openssl
+# drops fields its policy doesn't list, and GSA forbids the CA to change CN
+# or OU. EGMs are TLS servers too (hosts call them), hence serverAuth.
+commonName             = supplied
+organizationalUnitName = optional
+serialNumber           = optional
 
 [est_extensions]
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
-extendedKeyUsage = clientAuth
+extendedKeyUsage = clientAuth, serverAuth
 # Where relying parties check revocation: estd's revocation listener
 # (config-openssl.json "revocation"). openssl builds these certificates, so
 # the URLs are configured here rather than in estd.

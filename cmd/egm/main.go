@@ -5,7 +5,7 @@
 //
 // Factory-floor flow, with the vendor's factory CA (vendorca) in the middle:
 //
-//	egm factory-csr     -dir <machine> -serial AG-000123 [-out req.pem]
+//	egm factory-csr     -dir <machine> -serial AG-000123 -egm-id ACM_000123 [-out req.pem]
 //	vendorca sign       -dir <pki> -csr req.pem -serial AG-000123 -out chain.pem
 //	egm factory-install -dir <machine> -chain chain.pem [-root <vendor-root.crt>]
 //	egm status          -dir <machine>
@@ -103,17 +103,18 @@ func runFactoryCSR(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", "", "machine directory (required)")
 	serial := fs.String("serial", "", "the machine's serial number, e.g. AG-000123 (required)")
+	egmID := fs.String("egm-id", "", "the machine's G2S EGM ID assigned by the line, e.g. ACM_000123 (required)")
 	out := fs.String("out", "", "also write the CSR (PEM) here, for handing to the factory CA")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" || *serial == "" {
-		fmt.Fprintln(stderr, "egm factory-csr: -dir and -serial are required")
+	if *dir == "" || *serial == "" || *egmID == "" {
+		fmt.Fprintln(stderr, "egm factory-csr: -dir, -serial and -egm-id are required")
 		fs.Usage()
 		return 2
 	}
 	m := egm.Open(*dir)
-	csrPEM, err := m.FactoryCSR(*serial)
+	csrPEM, err := m.FactoryCSR(*serial, *egmID)
 	if err != nil {
 		fmt.Fprintln(stderr, "egm factory-csr:", err)
 		return 1
@@ -187,6 +188,9 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Machine %s (%s)\n", serial, *dir)
+	if id, err := m.EGMID(); err == nil {
+		fmt.Fprintf(stdout, "  EGM ID:            %q\n", id)
+	}
 	c, err := m.FactoryCertificate()
 	switch {
 	case err != nil:

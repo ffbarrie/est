@@ -27,7 +27,7 @@ func (f vendorFixture) revoked(t *testing.T, serial *big.Int) bool {
 // with the given factory credentials, returning the operational cert/key.
 func (f vendorFixture) bootstrap(t *testing.T, factoryCert *x509.Certificate, factoryKey crypto.Signer, serial string) (*x509.Certificate, crypto.Signer) {
 	t.Helper()
-	csr, key := deviceCSR(t, "egm-"+serial, serial)
+	csr, key := egmCSR(t, serial)
 	status, cert := f.post(t, "simpleenroll", factoryCert, factoryKey, csr)
 	if status != http.StatusOK {
 		t.Fatalf("bootstrap %s: status %d", serial, status)
@@ -44,7 +44,7 @@ func TestRAMClearLifecycle(t *testing.T) {
 
 	// Day one: bootstrap, then a routine renewal.
 	op1, key1 := f.bootstrap(t, factoryCert, factoryKey, "AG-000123")
-	csr, key2 := deviceCSR(t, "egm-AG-000123", "AG-000123")
+	csr, key2 := egmCSR(t, "AG-000123")
 	status, op2 := f.post(t, "simplereenroll", op1, key1, csr)
 	if status != http.StatusOK {
 		t.Fatalf("renewal status = %d, want 200", status)
@@ -85,13 +85,13 @@ func TestRAMClearLifecycle(t *testing.T) {
 
 	// Superseded certificates are refused on both endpoints...
 	for _, ep := range []string{"simplereenroll", "simpleenroll"} {
-		csr, _ := deviceCSR(t, "egm-AG-000123", "AG-000123")
+		csr, _ := egmCSR(t, "AG-000123")
 		if status, _ := f.post(t, ep, op2, key2, csr); status != http.StatusForbidden {
 			t.Errorf("%s with superseded op2: status = %d, want 403", ep, status)
 		}
 	}
 	// ...while the new one renews normally.
-	csr, _ = deviceCSR(t, "egm-AG-000123", "AG-000123")
+	csr, _ = egmCSR(t, "AG-000123")
 	if status, _ := f.post(t, "simplereenroll", op3, key3, csr); status != http.StatusOK {
 		t.Errorf("renewal with op3: status = %d, want 200", status)
 	}
@@ -132,7 +132,7 @@ func TestRebootstrap_ConcurrentLeavesOneLiveCertificate(t *testing.T) {
 	var wg sync.WaitGroup
 	statuses := make([]int, n)
 	for i := 0; i < n; i++ {
-		csr, _ := deviceCSR(t, "egm", "AG-000123")
+		csr, _ := egmCSR(t, "AG-000123")
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -165,7 +165,7 @@ func TestEnrollStoreErrorsAre500(t *testing.T) {
 	t.Run("device index lookup", func(t *testing.T) {
 		f := newVendorTestServerWithStore(t, true, &fakeStore{deviceCertsErr: errors.New("disk on fire")})
 		fc, fk := f.acme.issueFactoryCert(t, "AG-000123")
-		csr, _ := deviceCSR(t, "egm", "AG-000123")
+		csr, _ := egmCSR(t, "AG-000123")
 		if status, _ := f.post(t, "simpleenroll", fc, fk, csr); status != http.StatusInternalServerError {
 			t.Errorf("status = %d, want 500", status)
 		}
@@ -209,7 +209,7 @@ func TestRebootstrap_CallsBackendRevoker(t *testing.T) {
 	})
 	fc, fk := f.acme.issueFactoryCert(t, "AG-000123")
 	op1, key1 := f.bootstrap(t, fc, fk, "AG-000123")
-	csr, _ := deviceCSR(t, "egm-AG-000123", "AG-000123")
+	csr, _ := egmCSR(t, "AG-000123")
 	if status, _ := f.post(t, "simplereenroll", op1, key1, csr); status != http.StatusOK {
 		t.Fatalf("renewal: %d", status)
 	}
@@ -220,7 +220,7 @@ func TestRebootstrap_CallsBackendRevoker(t *testing.T) {
 	// The backend is down during the re-bootstrap: estd fails the request
 	// rather than leave the CA's own revocation state behind its store.
 	backend.failing = true
-	csr2, _ := deviceCSR(t, "egm-AG-000123", "AG-000123")
+	csr2, _ := egmCSR(t, "AG-000123")
 	if status, _ := f.post(t, "simpleenroll", fc, fk, csr2); status != http.StatusInternalServerError {
 		t.Fatalf("re-bootstrap with failing backend: %d, want 500", status)
 	}

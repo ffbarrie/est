@@ -24,7 +24,9 @@ type LocalCA struct {
 
 	// ExtKeyUsage is applied to every certificate this CA issues. It is
 	// never taken from the CSR. Defaults to ExtKeyUsageClientAuth, the
-	// primary use case for mTLS-authenticated EST clients.
+	// primary use case for mTLS-authenticated EST clients; estd sets it
+	// from issued_ext_key_usage (devices that are also TLS servers need
+	// server authentication too).
 	ExtKeyUsage []x509.ExtKeyUsage
 
 	// NotBeforeSkew backdates issued certificates' NotBefore to tolerate

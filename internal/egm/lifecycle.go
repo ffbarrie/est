@@ -145,7 +145,11 @@ func (m *Machine) reenroll(ctx context.Context, serverURL string) (old, renewed 
 	if err != nil {
 		return nil, nil, err
 	}
-	renewed, newChain, err := m.acceptOperatorCert(certs, newSE.Public(), serial, anchors)
+	egmID, err := m.EGMID()
+	if err != nil {
+		return nil, nil, err
+	}
+	renewed, newChain, err := m.acceptOperatorCert(certs, newSE.Public(), serial, egmID, anchors)
 	if err != nil {
 		return nil, nil, err
 	}

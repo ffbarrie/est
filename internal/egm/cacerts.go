@@ -237,6 +237,12 @@ func (m *Machine) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string)
 		return fmt.Errorf("%w: served %s, confirmed %s", ErrFingerprintMismatch, strings.Join(offered, " and "), confirmedFingerprint)
 	}
 	anchors := append([]*x509.Certificate{confirmed}, findNewAnchors(cc.Certs, []*x509.Certificate{confirmed}, time.Now())...)
+	if len(cc.ServerChain) == 0 {
+		return errors.New("egm: EST server presented no TLS certificate")
+	}
+	if err := checkNotGSARole(cc.ServerChain[0]); err != nil {
+		return err
+	}
 
 	roots := x509.NewCertPool()
 	for _, a := range anchors {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -14,7 +15,7 @@ import (
 func issueSerials(t *testing.T, pki string, serials ...string) {
 	t.Helper()
 	for _, s := range serials {
-		if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: s}), SignOptions{Serial: s}); err != nil {
+		if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: s}), SignOptions{EGMID: "ACM_" + s, Serial: s}); err != nil {
 			t.Fatalf("Sign %s: %v", s, err)
 		}
 	}
@@ -64,8 +65,13 @@ func TestShip_WritesOperatorMetadata(t *testing.T) {
 		t.Errorf("devices not sorted by serial: %s", raw)
 	}
 	for _, d := range shape.Devices {
+		// Each record carries the EGM ID assigned at the factory, which
+		// estd requires as the machine's operator certificate CN.
+		if d["egm_id"] != "ACM_"+d["serial_number"].(string) {
+			t.Errorf("egm_id %v for %v", d["egm_id"], d["serial_number"])
+		}
 		for k := range d {
-			if k != "serial_number" && k != "model" && k != "attributes" {
+			if k != "serial_number" && k != "egm_id" && k != "model" && k != "attributes" {
 				t.Errorf("unexpected field %q in %s", k, raw)
 			}
 		}
@@ -193,5 +199,22 @@ func TestTransfer(t *testing.T) {
 		if err := call(); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+// TestShip_WithoutEGMID: a device signed without an EGM ID ships without
+// one, so a generic estd vendor accepts its metadata.
+func TestShip_WithoutEGMID(t *testing.T) {
+	pki := initPKI(t)
+	if _, err := Sign(pki, deviceCSR(t, newP256(t), pkix.Name{SerialNumber: "K-1"}), SignOptions{Serial: "K-1"}); err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(t.TempDir(), "devices.json")
+	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"K-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(meta)
+	if strings.Contains(string(raw), "egm_id") {
+		t.Errorf("egm_id written for a device without one: %s", raw)
 	}
 }

@@ -15,8 +15,8 @@ import (
 //
 //	{
 //	  "devices": [
-//	    {"serial_number": "AG-000123", "model": "Phoenix 27",
-//	     "attributes": {"cabinet": "upright"}}
+//	    {"serial_number": "AG-000123", "egm_id": "ACM_AG-000123",
+//	     "model": "Phoenix 27", "attributes": {"cabinet": "upright"}}
 //	  ]
 //	}
 //
@@ -40,9 +40,24 @@ type FileRegistry struct {
 	vendors map[string]*vendorFile
 }
 
+// Source is where one vendor's metadata comes from, and how to read it.
+type Source struct {
+	// Path is the vendor's metadata file.
+	Path string
+	// Profile is the vendor's identity profile: ProfileGeneric (also "")
+	// or ProfileGSAG2S.
+	Profile string
+	// ManufacturerID is the vendor's GSA manufacturer prefix (see
+	// ValidManufacturerID), with ProfileGSAG2S only: every EGM ID in the
+	// file must start with it.
+	ManufacturerID string
+}
+
 type vendorFile struct {
-	vendorID string
-	path     string
+	vendorID       string
+	path           string
+	profile        string
+	manufacturerID string
 
 	mu      sync.Mutex
 	modTime time.Time
@@ -50,14 +65,32 @@ type vendorFile struct {
 	devices map[string]*Device
 }
 
-// NewFileRegistry loads one metadata file per vendor. files maps vendor ID
-// to file path. Every file must load successfully: a missing or malformed
-// file at startup is an error, not something to discover on the first
-// enrollment attempt.
-func NewFileRegistry(files map[string]string) (*FileRegistry, error) {
-	r := &FileRegistry{vendors: make(map[string]*vendorFile, len(files))}
-	for vendorID, path := range files {
-		vf := &vendorFile{vendorID: vendorID, path: path}
+// NewFileRegistry loads one metadata file per vendor; sources maps vendor
+// ID to its source. Every file must load successfully: a missing or
+// malformed file at startup is an error, not something to discover on the
+// first enrollment attempt. Manufacturer IDs must be valid and distinct,
+// which (with every EGM ID starting with its vendor's prefix) keeps EGM
+// IDs unique across vendors.
+func NewFileRegistry(sources map[string]Source) (*FileRegistry, error) {
+	r := &FileRegistry{vendors: make(map[string]*vendorFile, len(sources))}
+	prefixes := make(map[string]string, len(sources))
+	for vendorID, src := range sources {
+		switch src.Profile {
+		case "":
+			src.Profile = ProfileGeneric
+		case ProfileGeneric:
+		case ProfileGSAG2S:
+			if !ValidManufacturerID(src.ManufacturerID) {
+				return nil, fmt.Errorf("devices: vendor %q: GSA manufacturer ID %q must be 3 characters A-Z/0-9", vendorID, src.ManufacturerID)
+			}
+			if other, dup := prefixes[src.ManufacturerID]; dup {
+				return nil, fmt.Errorf("devices: vendors %q and %q share GSA manufacturer ID %q", other, vendorID, src.ManufacturerID)
+			}
+			prefixes[src.ManufacturerID] = vendorID
+		default:
+			return nil, fmt.Errorf("devices: vendor %q: unknown identity profile %q", vendorID, src.Profile)
+		}
+		vf := &vendorFile{vendorID: vendorID, path: src.Path, profile: src.Profile, manufacturerID: src.ManufacturerID}
 		if _, err := vf.reloadIfChanged(); err != nil {
 			return nil, err
 		}
@@ -116,7 +149,7 @@ func (vf *vendorFile) reloadIfChangedLocked() (bool, error) {
 		return false, nil
 	}
 
-	devices, err := parseMetadataFile(vf.vendorID, vf.path)
+	devices, err := parseMetadataFile(vf.vendorID, vf.profile, vf.manufacturerID, vf.path)
 	if err != nil {
 		// Record the stat anyway so a broken file is reported once, not on
 		// every lookup, until it changes again.
@@ -129,12 +162,12 @@ func (vf *vendorFile) reloadIfChangedLocked() (bool, error) {
 	return true, nil
 }
 
-func parseMetadataFile(vendorID, path string) (map[string]*Device, error) {
+func parseMetadataFile(vendorID, profile, manufacturerID, path string) (map[string]*Device, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("devices: read %s metadata: %w", vendorID, err)
 	}
-	devices, err := parseMetadata(vendorID, data)
+	devices, err := parseMetadata(vendorID, profile, manufacturerID, data)
 	if err != nil {
 		return nil, fmt.Errorf("devices: %s metadata %s: %w", vendorID, path, err)
 	}
@@ -142,8 +175,12 @@ func parseMetadataFile(vendorID, path string) (map[string]*Device, error) {
 }
 
 // parseMetadata parses one vendor's metadata file contents. Vendors are
-// only semi-trusted, so FuzzParseMetadata exercises this path.
-func parseMetadata(vendorID string, data []byte) (map[string]*Device, error) {
+// only semi-trusted, so FuzzParseMetadata exercises this path. Every device
+// needs a unique serial number. With the gsa-g2s profile it also needs a
+// valid EGM ID with the vendor's manufacturer prefix, unique even after
+// case and space folding (and no common_name); with the generic profile no
+// egm_id is allowed.
+func parseMetadata(vendorID, profile, manufacturerID string, data []byte) (map[string]*Device, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var mf metadataFile
@@ -152,6 +189,7 @@ func parseMetadata(vendorID string, data []byte) (map[string]*Device, error) {
 	}
 
 	devices := make(map[string]*Device, len(mf.Devices))
+	egmIDs := make(map[string]string, len(mf.Devices)) // folded EGM ID -> serial
 	for i := range mf.Devices {
 		d := mf.Devices[i]
 		if d.SerialNumber == "" {
@@ -160,7 +198,22 @@ func parseMetadata(vendorID string, data []byte) (map[string]*Device, error) {
 		if _, dup := devices[d.SerialNumber]; dup {
 			return nil, fmt.Errorf("duplicate serial_number %q", d.SerialNumber)
 		}
-		d.Vendor = vendorID
+		if profile == ProfileGSAG2S {
+			if d.CommonName != "" {
+				return nil, fmt.Errorf("device %q: common_name isn't used with the %s profile (the CN is the egm_id)", d.SerialNumber, ProfileGSAG2S)
+			}
+			if err := CheckEGMID(d.EGMID, manufacturerID); err != nil {
+				return nil, fmt.Errorf("device %q: %w", d.SerialNumber, err)
+			}
+			folded := FoldEGMID(d.EGMID)
+			if other, dup := egmIDs[folded]; dup {
+				return nil, fmt.Errorf("devices %q and %q have the same egm_id (ignoring case and spaces): %q", other, d.SerialNumber, d.EGMID)
+			}
+			egmIDs[folded] = d.SerialNumber
+		} else if d.EGMID != "" {
+			return nil, fmt.Errorf("device %q: egm_id is only for vendors with the %s identity profile", d.SerialNumber, ProfileGSAG2S)
+		}
+		d.Vendor, d.Profile = vendorID, profile
 		devices[d.SerialNumber] = &d
 	}
 	return devices, nil

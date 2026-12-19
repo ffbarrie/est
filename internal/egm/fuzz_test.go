@@ -17,9 +17,14 @@ import (
 // issueFor has ca issue a client-auth certificate for pub with the given
 // subject serialNumber.
 func issueFor(f *testing.F, ca testCA, pub any, serial string, isCA bool) *x509.Certificate {
+	return issueForRole(f, ca, pub, serial, RoleOU, isCA)
+}
+
+// issueForRole: CN = "TST_<serial>" (the machine's EGM ID), OU = role.
+func issueForRole(f *testing.F, ca testCA, pub any, serial, role string, isCA bool) *x509.Certificate {
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(42),
-		Subject:      pkix.Name{CommonName: serial, SerialNumber: serial},
+		Subject:      pkix.Name{CommonName: "TST_" + serial, OrganizationalUnit: []string{role}, SerialNumber: serial},
 		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
@@ -160,6 +165,9 @@ func FuzzAcceptEnrollResponse(f *testing.F) {
 	f.Add(b64(certsOnly(issueFor(f, other, opKey.Public(), "AG-1", false), other.cert)))
 	f.Add(b64(certsOnly(issueFor(f, op, opKey.Public(), "AG-2", false))))
 	f.Add(b64(certsOnly(issueFor(f, op, opKey.Public(), "AG-1", true))))
+	// The right CA, key and serial, but another role: a G2S host's
+	// certificate for this machine's key must not be accepted (GSA §2.6.4.4).
+	f.Add(b64(certsOnly(issueForRole(f, op, opKey.Public(), "AG-1", "G2S_host", false))))
 	f.Add([]byte("x"))
 	m := Open(filepath.Join(f.TempDir(), "AG-1")) // no operator/cacerts.pem: anchor only
 
@@ -168,9 +176,12 @@ func FuzzAcceptEnrollResponse(f *testing.F) {
 		if err != nil {
 			return
 		}
-		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", []*x509.Certificate{op.cert})
+		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", "TST_AG-1", []*x509.Certificate{op.cert})
 		if err != nil {
 			return
+		}
+		if ou := got.Subject.OrganizationalUnit; len(ou) != 1 || ou[0] != RoleOU || got.Subject.CommonName != "TST_AG-1" {
+			t.Fatalf("accepted a certificate for another role or EGM ID: %s", got.Subject)
 		}
 		if !got.PublicKey.(*ecdsa.PublicKey).Equal(opKey.Public()) || got.Subject.SerialNumber != "AG-1" || got.IsCA {
 			t.Fatalf("accepted a certificate that isn't the machine's: %s", got.Subject)

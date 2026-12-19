@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"log/slog"
 
@@ -24,7 +25,7 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 	}
 
 	anchors := make(map[string][]*x509.Certificate, len(cfg.Vendors))
-	metadataFiles := make(map[string]string, len(cfg.Vendors))
+	metadataFiles := make(map[string]devices.Source, len(cfg.Vendors))
 	for _, v := range cfg.Vendors {
 		for _, f := range v.TrustAnchorFiles {
 			certs, err := estapi.LoadPEMCertificates(f)
@@ -33,7 +34,7 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 			}
 			anchors[v.ID] = append(anchors[v.ID], certs...)
 		}
-		metadataFiles[v.ID] = v.DeviceMetadataFile
+		metadataFiles[v.ID] = devices.Source{Path: v.DeviceMetadataFile, Profile: v.IdentityProfile, ManufacturerID: v.GSAManufacturerID}
 	}
 
 	va, err := estapi.NewVendorAnchors(operational, anchors)
@@ -49,4 +50,19 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 			"anchors", len(anchors[v.ID]), "metadata", v.DeviceMetadataFile)
 	}
 	return va, reg, nil
+}
+
+// checkGSAServerRole: where GSA devices enroll (any vendor with the gsa-g2s
+// identity profile), estd's own TLS certificate must not carry a GSA role,
+// so no EGM can take the certificate service for a G2S host. Deployments
+// without GSA vendors aren't subject to GSA rules.
+func checkGSAServerRole(cfg *config.Config, tlsConfig *tls.Config) error {
+	gsa := false
+	for _, v := range cfg.Vendors {
+		gsa = gsa || v.IdentityProfile == devices.ProfileGSAG2S
+	}
+	if !gsa || len(tlsConfig.Certificates) == 0 || tlsConfig.Certificates[0].Leaf == nil {
+		return nil
+	}
+	return estapi.CheckNotGSAEndEntity(tlsConfig.Certificates[0].Leaf)
 }

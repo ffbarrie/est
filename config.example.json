@@ -7,6 +7,7 @@
   "ca_backend": "local",
   "ca_cert_file": "/etc/estd/ca.crt",
   "ca_key_file": "/etc/estd/ca.key",
+  "issued_ext_key_usage": ["clientAuth", "serverAuth"],
 
   "store_dir": "/var/lib/estd",
   "cert_validity": "8760h",
@@ -22,6 +23,8 @@
     {
       "id": "acme",
       "name": "Acme Gaming",
+      "identity_profile": "gsa-g2s",
+      "gsa_manufacturer_id": "ACM",
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     }

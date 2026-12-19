@@ -5,9 +5,9 @@
 //
 // Usage:
 //
-//	vendorca init  -dir <pki-dir> -vendor "Acme Gaming"
-//	vendorca sign  -dir <pki-dir> -csr req.pem -serial AG-000123 -out chain.pem [-cn "Phoenix 27"]
-//	vendorca issue -dir <pki-dir> -out <machines-dir> -serial AG-000123 [-cn "Phoenix 27"]
+//	vendorca init  -dir <pki-dir> -vendor "Acme Gaming" [-gsa-id ACM]
+//	vendorca sign  -dir <pki-dir> -csr req.pem -serial AG-000123 [-egm-id ACM_000123] -out chain.pem [-cn "Phoenix 27"]
+//	vendorca issue -dir <pki-dir> -out <machines-dir> -serial AG-000123 [-egm-id ACM_000123] [-cn "Phoenix 27"]
 //	vendorca ship   -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...] [-model M] [-attr k=v ...]
 //	vendorca unship -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...]
 //
@@ -76,6 +76,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", "", "directory to create the factory PKI in (required)")
 	vendor := fs.String("vendor", "", `vendor name, e.g. "Acme Gaming" (required)`)
+	gsaID := fs.String("gsa-id", "", "for a vendor of GSA G2S EGMs: its GSA manufacturer ID as it begins its EGM IDs, 3 characters A-Z/0-9, e.g. ACM")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -84,7 +85,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	if err := vendorpki.Init(*dir, *vendor); err != nil {
+	if err := vendorpki.Init(*dir, *vendor, *gsaID); err != nil {
 		fmt.Fprintln(stderr, "vendorca init:", err)
 		return 1
 	}
@@ -99,6 +100,7 @@ func runSign(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", "", "factory PKI directory created by init (required)")
 	csrPath := fs.String("csr", "", "the machine's certificate request, PEM (required)")
 	serial := fs.String("serial", "", "serial number the production line is programming; the CSR must carry exactly this (required)")
+	egmID := fs.String("egm-id", "", "for a GSA G2S EGM: the EGM ID the line assigns this machine, starting with the vendor's GSA ID, e.g. ACM_000123")
 	cn := fs.String("cn", "", `subject common name, e.g. a product line (default "<vendor> EGM")`)
 	out := fs.String("out", "", "write the chain (factory cert + issuing CA, PEM) here (required)")
 	if err := fs.Parse(args); err != nil {
@@ -119,7 +121,7 @@ func runSign(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vendorca sign: no PEM CERTIFICATE REQUEST in %s\n", *csrPath)
 		return 1
 	}
-	chain, err := vendorpki.Sign(*dir, block.Bytes, vendorpki.SignOptions{Serial: *serial, CommonName: *cn})
+	chain, err := vendorpki.Sign(*dir, block.Bytes, vendorpki.SignOptions{Serial: *serial, CommonName: *cn, EGMID: *egmID})
 	if err != nil {
 		fmt.Fprintln(stderr, "vendorca sign:", err)
 		return 1
@@ -128,7 +130,7 @@ func runSign(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vendorca sign:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Issued factory certificate for %s (subject %s)\n", *serial, chain[0].Subject)
+	fmt.Fprintf(stdout, "Issued factory certificate for %s, EGM ID %q (subject %s)\n", *serial, *egmID, chain[0].Subject)
 	fmt.Fprintf(stdout, "Chain for the machine: %s\n", *out)
 	return 0
 }
@@ -143,24 +145,25 @@ func runIssue(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", "", "factory PKI directory created by init (required)")
 	out := fs.String("out", "", "machines directory; the machine is created in <out>/<serial>/ (required)")
 	serial := fs.String("serial", "", "device serial number, e.g. AG-000123 (required)")
+	egmID := fs.String("egm-id", "", "the machine's G2S EGM ID, starting with the vendor's GSA ID, e.g. ACM_000123 (required: the simulated machine is a G2S EGM)")
 	cn := fs.String("cn", "", `subject common name, e.g. a product line (default "<vendor> EGM")`)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" || *out == "" || *serial == "" {
-		fmt.Fprintln(stderr, "vendorca issue: -dir, -out and -serial are required")
+	if *dir == "" || *out == "" || *serial == "" || *egmID == "" {
+		fmt.Fprintln(stderr, "vendorca issue: -dir, -out, -serial and -egm-id are required")
 		fs.Usage()
 		return 2
 	}
 
 	m := egm.Open(filepath.Join(*out, *serial))
-	csrPEM, err := m.FactoryCSR(*serial)
+	csrPEM, err := m.FactoryCSR(*serial, *egmID)
 	if err != nil {
 		fmt.Fprintln(stderr, "vendorca issue:", err)
 		return 1
 	}
 	block, _ := pem.Decode(csrPEM)
-	chain, err := vendorpki.Sign(*dir, block.Bytes, vendorpki.SignOptions{Serial: *serial, CommonName: *cn})
+	chain, err := vendorpki.Sign(*dir, block.Bytes, vendorpki.SignOptions{Serial: *serial, CommonName: *cn, EGMID: *egmID})
 	if err != nil {
 		fmt.Fprintln(stderr, "vendorca issue:", err)
 		return 1
@@ -169,7 +172,7 @@ func runIssue(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vendorca issue:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Issued factory certificate for %s (subject %s)\n", *serial, chain[0].Subject)
+	fmt.Fprintf(stdout, "Issued factory certificate for %s, EGM ID %q (subject %s)\n", *serial, *egmID, chain[0].Subject)
 	fmt.Fprintf(stdout, "Machine: %s\n  TLS identity: --cert %s --key %s\n", m.Dir, m.FactoryChainPath(), m.FactoryKeyPath())
 	return 0
 }

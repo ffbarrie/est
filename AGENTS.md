@@ -145,11 +145,26 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   loads the CA key (the store is the local CA's revocation state).
 - **Enrollment identity check is intentionally simple** (`internal/estapi/identity.go`),
   and applies to operational clients on **both** `/simpleenroll` and `/simplereenroll`:
-  exact CommonName match, exact subject serialNumber match (the device serial
-  bound at bootstrap), plus an identical SAN set between the CSR and the
+  the same subject attributes (every type and value, compared as a sorted multiset
+  element by element — CN, OU and the device serialNumber included, so a renewal can
+  never change a role such as GSA's) plus an identical SAN set between the CSR and the
   authenticated client certificate. Not a general policy engine — mismatches are
   rejected outright (403), not partially honored. An operational certificate is never
   a licence to enroll other identities; only vendor bootstrap issues a new identity.
+- **estd stays general; GSA is an opt-in identity profile.** Each vendor's
+  `identity_profile` (`devices.ProfileGeneric` default, `devices.ProfileGSAG2S`) decides
+  the identity bootstrap issues, via `devices.Device.Identity()`; `checkBootstrapSubject`
+  (`internal/estapi/policy.go`) requires the CSR subject to be exactly that CN and OUs plus
+  one serialNumber, with no requested extensions; estd checks, never rewrites (GSA forbids
+  the CA to change CN/OU). Generic: CN = record `common_name` or the serial, no OU, no
+  `egm_id`. gsa-g2s: the vendor needs `gsa_manufacturer_id` (3 chars A-Z/0-9, unique) and
+  each record an `egm_id` (`[A-Z0-9]{3}_[ -~]{1,28}`, the vendor's prefix, unique even after
+  `devices.FoldEGMID` case/space folding); CN = egm_id, OU = G2S_egm. `checkKeyPolicy` (RSA
+  2048-8192, ECDSA P-256/384/521) runs before any CA backend for everyone. Issued EKU is CA
+  config (`issued_ext_key_usage`, default clientAuth), never the CSR. GSA-only code lives in
+  `internal/estapi/gsa.go`; estd applies `CheckNotGSAEndEntity` to its own server
+  certificate only when a vendor uses gsa-g2s (`checkGSAServerRole`). Don't add GSA rules
+  that apply to deployments without GSA vendors.
 - **`vendorca`/`internal/vendorpki` simulate a different organization** (the device
   manufacturer). Keep them independent of estd's packages (`internal/ca`, `internal/estapi`,
   …): estd must only ever consume their outputs (root certificate, device chains,
@@ -164,6 +179,11 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   the file-backed simulation. Factory signing is strict: proof of possession, CSR subject
   `serialNumber` exactly equal to the line's serial, and each serial issued only once
   (`<pki>/issued/<serial>.crt`); only the serial and public key are taken from the CSR.
+  For a GSA vendor (`init -gsa-id`) the line may also assign the EGM ID
+  (`SignOptions.EGMID`, optional): reserved O_EXCL in
+  `<pki>/egm-ids/` (folded, released if issuance fails), recorded in
+  `issued/<serial>.egmid`, shipped as `egm_id`. `vendorpki` and `egm` keep their own copy
+  of the EGM ID pattern (no shared code with estd).
 - **`egm` is an EST client with its own wire-format code.** It decodes certs-only PKCS#7
   itself (`internal/egm/pkcs7.go`) rather than importing `internal/pkcs7`, and never uses an
   HTTP proxy from the environment. Commissioning (`egm cacerts`) is RFC 7030 §4.1.1
@@ -175,8 +195,9 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   Bootstrap enrollment (`egm enroll`) authenticates the server with that anchor only
   (`VerifyConnection`, never system roots), presents the factory chain via
   `GetClientCertificate`, uses a separate operator key (`operator/ldevid.key`, behind
-  `SecureElement`, reused across failed attempts), and accepts the returned certificate
-  only if it's for that key and serial and verifies to the anchor for client auth.
+  `SecureElement`, reused across failed attempts), requests `CN=<factory/egm-id>,
+  OU=G2S_egm, serialNumber`, and accepts the returned certificate only if it's for that key,
+  serial, EGM ID and exactly that OU and verifies to the anchor for client auth.
   Renewal (`egm reenroll`) authenticates with the current operator identity, copies its
   subject and SANs into the CSR, and always rekeys: the new key waits in
   `operator/ldevid.key.new` (reused on retry) and replaces the live key and certificate

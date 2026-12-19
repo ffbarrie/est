@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,32 @@ func deviceCSR(t *testing.T, cn, serial string) ([]byte, crypto.Signer) {
 	}, key)
 	if err != nil {
 		t.Fatalf("create CSR: %v", err)
+	}
+	return der, key
+}
+
+// egmCSR builds the CSR a registered fixture device sends, asking for its
+// registered identity. "acme" is a GSA vendor (gsa-g2s profile): CN = the
+// EGM ID "ACM_<serial>", OU = G2S_egm. "other" (serials OT-*) is a generic
+// vendor: CN = the record's common_name, "device-<serial>", no OU. Both
+// carry serialNumber = serial.
+func egmCSR(t *testing.T, serial string) ([]byte, crypto.Signer) {
+	t.Helper()
+	if strings.HasPrefix(serial, "OT-") {
+		return csrWithSubject(t, pkix.Name{CommonName: "device-" + serial, SerialNumber: serial})
+	}
+	return csrWithSubject(t, pkix.Name{CommonName: "ACM_" + serial, OrganizationalUnit: []string{devices.OUG2SEGM}, SerialNumber: serial})
+}
+
+func csrWithSubject(t *testing.T, subject pkix.Name) ([]byte, crypto.Signer) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject}, key)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return der, key
 }
@@ -129,11 +156,14 @@ func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wr
 		acmeFile := filepath.Join(dir, "acme.json")
 		otherFile := filepath.Join(dir, "other.json")
 		writeTestFile(t, acmeFile, `{"devices": [
-			{"serial_number": "AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}},
-			{"serial_number": "AG-000124"}
+			{"serial_number": "AG-000123", "egm_id": "ACM_AG-000123", "model": "Phoenix 27", "attributes": {"cabinet": "upright"}},
+			{"serial_number": "AG-000124", "egm_id": "ACM_AG-000124"}
 		]}`)
-		writeTestFile(t, otherFile, `{"devices": [{"serial_number": "OT-1"}]}`)
-		reg, err := devices.NewFileRegistry(map[string]string{"acme": acmeFile, "other": otherFile})
+		writeTestFile(t, otherFile, `{"devices": [{"serial_number": "OT-1", "common_name": "device-OT-1"}]}`)
+		reg, err := devices.NewFileRegistry(map[string]devices.Source{
+			"acme":  {Path: acmeFile, Profile: devices.ProfileGSAG2S, ManufacturerID: "ACM"},
+			"other": {Path: otherFile, Profile: devices.ProfileGeneric},
+		})
 		if err != nil {
 			t.Fatalf("NewFileRegistry: %v", err)
 		}
@@ -186,7 +216,7 @@ func TestBootstrap_RegisteredDeviceEnrollsThenReenrolls(t *testing.T) {
 	f := newVendorTestServer(t, true)
 	factoryCert, factoryKey := f.acme.issueFactoryCert(t, "AG-000123")
 
-	csr, opKey := deviceCSR(t, "egm-ag-000123", "AG-000123")
+	csr, opKey := egmCSR(t, "AG-000123")
 	status, opCert := f.post(t, "simpleenroll", factoryCert, factoryKey, csr)
 	if status != http.StatusOK {
 		t.Fatalf("bootstrap simpleenroll status = %d, want 200", status)
@@ -210,12 +240,12 @@ func TestBootstrap_RegisteredDeviceEnrollsThenReenrolls(t *testing.T) {
 	}
 
 	// The new operational certificate renews through /simplereenroll.
-	csr2, _ := deviceCSR(t, "egm-ag-000123", "AG-000123")
+	csr2, _ := egmCSR(t, "AG-000123")
 	if status, _ := f.post(t, "simplereenroll", opCert, opKey, csr2); status != http.StatusOK {
 		t.Errorf("reenroll with operational cert status = %d, want 200", status)
 	}
 	// ...but cannot change the bound device serial.
-	csr3, _ := deviceCSR(t, "egm-ag-000123", "AG-000124")
+	csr3, _ := egmCSR(t, "AG-000124")
 	if status, _ := f.post(t, "simplereenroll", opCert, opKey, csr3); status != http.StatusForbidden {
 		t.Errorf("reenroll changing serial status = %d, want 403", status)
 	}
@@ -242,7 +272,7 @@ func TestBootstrap_Rejections(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cert, key := tc.vendor.issueFactoryCert(t, tc.certSer)
-			csr, _ := deviceCSR(t, "egm", tc.csrSer)
+			csr, _ := egmCSR(t, tc.csrSer)
 			if status, _ := f.post(t, tc.endpoint, cert, key, csr); status != tc.wantStatus {
 				t.Errorf("status = %d, want %d", status, tc.wantStatus)
 			}
@@ -262,7 +292,7 @@ func TestBootstrap_OperationalCertUnaffectedByVendors(t *testing.T) {
 func TestBootstrap_NoRegistryIs500(t *testing.T) {
 	f := newVendorTestServer(t, false)
 	cert, key := f.acme.issueFactoryCert(t, "AG-000123")
-	csr, _ := deviceCSR(t, "egm", "AG-000123")
+	csr, _ := egmCSR(t, "AG-000123")
 	if status, _ := f.post(t, "simpleenroll", cert, key, csr); status != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", status)
 	}
