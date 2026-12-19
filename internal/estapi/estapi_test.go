@@ -160,9 +160,11 @@ func TestHandleCACerts_NoClientCertRequired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	der, err := base64.StdEncoding.DecodeString(stripWhitespace(string(body)))
+	// Strict RFC 4648 decoding, no whitespace stripping: responses are a
+	// single unwrapped line (RFC 8951 §3; strict decoders reject CRLF).
+	der, err := base64.StdEncoding.Strict().DecodeString(string(body))
 	if err != nil {
-		t.Fatalf("base64 decode: %v", err)
+		t.Fatalf("strict base64 decode of %q: %v", body, err)
 	}
 	certs, err := pkcs7.DecodeCertsOnly(der)
 	if err != nil {
@@ -233,7 +235,7 @@ func TestHandleSimpleEnroll_IssuesCertificate(t *testing.T) {
 	}
 
 	body, _ := io.ReadAll(resp.Body)
-	der, err := base64.StdEncoding.DecodeString(stripWhitespace(string(body)))
+	der, err := base64.StdEncoding.Strict().DecodeString(string(body))
 	if err != nil {
 		t.Fatalf("base64 decode: %v", err)
 	}
@@ -358,7 +360,7 @@ func TestHandleCSRAttrs_Configured(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	got, err := base64.StdEncoding.DecodeString(stripWhitespace(string(body)))
+	got, err := base64.StdEncoding.Strict().DecodeString(string(body))
 	if err != nil {
 		t.Fatalf("base64 decode: %v", err)
 	}
