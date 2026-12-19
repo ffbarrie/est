@@ -23,8 +23,11 @@
 //
 // Lifecycle:
 //
-//	egm reenroll  -dir <machine> [-server <url>]   renewal (RFC 7030 §4.2.2), rekeying
-//	egm ram-clear -dir <machine> [-yes]            back to factory state
+//	egm reenroll       -dir <machine> [-server <url>]   renewal (RFC 7030 §4.2.2), rekeying
+//	egm cacerts-update -dir <machine> [-server <url>]   adopt a new operator root (rollover, RFC 7030 §4.1.3)
+//	egm ram-clear      -dir <machine> [-yes]            back to factory state
+//
+// reenroll checks for a root rollover first, as cacerts-update does.
 package main
 
 import (
@@ -38,6 +41,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ffbarrie/est/internal/egm"
@@ -54,7 +58,9 @@ Commands:
   factory-install  install the factory certificate chain issued by the factory CA
   cacerts          on the casino floor: fetch /cacerts, confirm the operator CA fingerprint, store it
   enroll           bootstrap-enroll with the factory identity: get the operator certificate
-  reenroll         renew the operator certificate (new key), authenticating with the current one
+  reenroll         renew the operator certificate (new key), authenticating with the current one;
+                   adopts a new operator root first if one is being rolled out
+  cacerts-update   adopt a new operator root vouched for by the current one (root rollover)
   ram-clear        simulate a RAM clear: erase all operator state, keep the factory identity
   status           show the machine's identities
 
@@ -75,6 +81,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runCACerts(args[1:], stdin, stdout, stderr)
 	case "enroll":
 		return runEnroll(args[1:], stdout, stderr)
+	case "cacerts-update":
+		return runCACertsUpdate(args[1:], stdout, stderr)
 	case "reenroll":
 		return runReenroll(args[1:], stdout, stderr)
 	case "ram-clear":
@@ -191,16 +199,23 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "    issued by:       %s\n", c.Issuer)
 		fmt.Fprintf(stdout, "    valid until:     %s\n", c.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
 	}
-	anchor, err := m.OperatorTrustAnchor()
+	anchors, err := m.OperatorTrustAnchors()
 	switch {
 	case err != nil:
 		fmt.Fprintln(stderr, "egm status:", err)
 		return 1
-	case anchor == nil:
+	case len(anchors) == 0:
 		fmt.Fprintln(stdout, "  operator trust:    not commissioned (run egm cacerts)")
 	default:
-		fmt.Fprintf(stdout, "  operator trust:    %s\n", anchor.Subject)
-		fmt.Fprintf(stdout, "    SHA-256:         %s\n", egm.Fingerprint(anchor))
+		for i, a := range anchors {
+			label := "  operator trust:    "
+			if i > 0 {
+				label = "    adopted root:    "
+			}
+			fmt.Fprintf(stdout, "%s%s\n", label, a.Subject)
+			fmt.Fprintf(stdout, "    SHA-256:         %s\n", egm.Fingerprint(a))
+			fmt.Fprintf(stdout, "    valid until:     %s\n", a.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+		}
 	}
 	opCert, err := m.OperatorCertificate()
 	switch {
@@ -254,19 +269,41 @@ func runCACerts(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "egm cacerts:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "EST server %s offers this operator CA (not yet trusted):\n", *server)
-	fmt.Fprintf(stdout, "  subject: %s\n", cc.Anchor.Subject)
-	fmt.Fprintf(stdout, "  SHA-256: %s\n", cc.Fingerprint())
+	if len(cc.Candidates) == 1 {
+		fmt.Fprintf(stdout, "EST server %s offers this operator CA (not yet trusted):\n", *server)
+	} else {
+		fmt.Fprintf(stdout, "EST server %s offers %d operator CAs (not yet trusted); a root rollover is in progress:\n", *server, len(cc.Candidates))
+	}
+	for i, c := range cc.Candidates {
+		prefix := "  "
+		if len(cc.Candidates) > 1 {
+			prefix = fmt.Sprintf("  [%d] ", i+1)
+		}
+		fmt.Fprintf(stdout, "%ssubject: %s\n", prefix, c.Subject)
+		fmt.Fprintf(stdout, "%sSHA-256: %s\n", strings.Repeat(" ", len(prefix)), egm.Fingerprint(c))
+	}
 
 	confirmed := *fingerprint
 	if confirmed == "" {
-		fmt.Fprint(stdout, "Compare with the fingerprint published by the operator.\nDoes it match exactly? Type yes to trust it: ")
-		answer, _ := bufio.NewReader(stdin).ReadString('\n')
+		in := bufio.NewReader(stdin)
+		choice := cc.Candidates[0]
+		if len(cc.Candidates) > 1 {
+			fmt.Fprint(stdout, "Which one matches the fingerprint published by the operator? Type its number: ")
+			answer, _ := in.ReadString('\n')
+			n, err := strconv.Atoi(strings.TrimSpace(answer))
+			if err != nil || n < 1 || n > len(cc.Candidates) {
+				fmt.Fprintln(stderr, "egm cacerts: no CA chosen; nothing stored")
+				return 1
+			}
+			choice = cc.Candidates[n-1]
+		}
+		fmt.Fprintf(stdout, "Compare %s with the fingerprint published by the operator.\nDoes it match exactly? Type yes to trust it: ", egm.Fingerprint(choice))
+		answer, _ := in.ReadString('\n')
 		if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
 			fmt.Fprintln(stderr, "egm cacerts: not confirmed; nothing stored")
 			return 1
 		}
-		confirmed = cc.Fingerprint()
+		confirmed = egm.Fingerprint(choice)
 	}
 	if err := m.InstallOperatorTrust(cc, confirmed); err != nil {
 		fmt.Fprintln(stderr, "egm cacerts:", err)
@@ -276,6 +313,11 @@ func runCACerts(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Commissioned: operator trust anchor stored in %s\n", filepath.Join(*dir, egm.OperatorDir, egm.OperatorTrustAnchorFile))
+	if anchors, err := m.OperatorTrustAnchors(); err == nil && len(anchors) > 1 {
+		for _, a := range anchors[1:] {
+			fmt.Fprintf(stdout, "Also trusted (rollover, vouched for by the confirmed CA): %s\n  SHA-256: %s\n", a.Subject, egm.Fingerprint(a))
+		}
+	}
 	return 0
 }
 
@@ -323,7 +365,10 @@ func runReenroll(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	m := egm.Open(*dir)
-	old, renewed, err := m.Reenroll(context.Background(), *server)
+	res, err := m.Reenroll(context.Background(), *server)
+	if res != nil {
+		reportTrustUpdate(stdout, stderr, "egm reenroll", res.AdoptedAnchors, res.TrustUpdateErr)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "egm reenroll:", err)
 		var pending *egm.PendingError
@@ -332,9 +377,48 @@ func runReenroll(args []string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
+	old, renewed := res.Old, res.Renewed
 	fmt.Fprintf(stdout, "Renewed: %s (new key)\n", renewed.Subject)
 	fmt.Fprintf(stdout, "  previous certificate: serial %s, valid until %s\n", old.SerialNumber.Text(16), old.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
 	fmt.Fprintf(stdout, "  new certificate:      serial %s, valid until %s\n", renewed.SerialNumber.Text(16), renewed.NotAfter.UTC().Format("2006-01-02 15:04:05 MST"))
+	return 0
+}
+
+// reportTrustUpdate prints the outcome of the rollover check that runs
+// before a renewal. A failed check is a warning, not an error: renewal
+// doesn't depend on it, and the next renewal tries again.
+func reportTrustUpdate(stdout, stderr io.Writer, cmd string, adopted []*x509.Certificate, err error) {
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: warning: could not check for a new operator root: %v\n", cmd, err)
+	}
+	for _, a := range adopted {
+		fmt.Fprintf(stdout, "Adopted new operator root (vouched for by the current one): %s\n  SHA-256: %s\n", a.Subject, egm.Fingerprint(a))
+	}
+}
+
+func runCACertsUpdate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cacerts-update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "machine directory (required)")
+	server := fs.String("server", "", "EST server base URL (default: the one used at commissioning)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" {
+		fmt.Fprintln(stderr, "egm cacerts-update: -dir is required")
+		fs.Usage()
+		return 2
+	}
+	adopted, err := egm.Open(*dir).UpdateOperatorTrust(context.Background(), *server)
+	if err != nil {
+		fmt.Fprintln(stderr, "egm cacerts-update:", err)
+		return 1
+	}
+	if len(adopted) == 0 {
+		fmt.Fprintln(stdout, "No new operator root: nothing to adopt.")
+		return 0
+	}
+	reportTrustUpdate(stdout, stderr, "egm cacerts-update", adopted, nil)
 	return 0
 }
 

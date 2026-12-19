@@ -83,6 +83,24 @@ type Config struct {
 	// responder on a separate plain-HTTP listener. Optional; "local" and
 	// "openssl" backends.
 	Revocation *RevocationConfig `json:"revocation,omitempty"`
+
+	// CARollover adds root key rollover certificates (RFC 7030 §4.1.3) to
+	// /cacerts, so machines can learn the new root before issuance moves
+	// to it. Optional; "local" and "openssl" backends. `estd rollover`
+	// creates the files.
+	CARollover *CARolloverConfig `json:"ca_rollover,omitempty"`
+}
+
+// CARolloverConfig names the three certificates estd serves alongside the
+// current root (ca_cert_file) during a root key rollover. estd checks at
+// startup that they link to the current root and refuses to start if not.
+type CARolloverConfig struct {
+	// NewCACertFile is the new root, self-signed (NewWithNew).
+	NewCACertFile string `json:"new_ca_cert_file"`
+	// NewWithOldCertFile certifies the new root's key with the current one.
+	NewWithOldCertFile string `json:"new_with_old_cert_file"`
+	// OldWithNewCertFile certifies the current root's key with the new one.
+	OldWithNewCertFile string `json:"old_with_new_cert_file"`
 }
 
 // RevocationConfig configures CRL and OCSP publishing (internal/revocation).
@@ -339,6 +357,21 @@ func (c *Config) Validate() error {
 		files = append(files, e.ClientCertFile, e.ClientKeyFile)
 		if e.ServerCAFile != "" {
 			files = append(files, e.ServerCAFile)
+		}
+	}
+
+	if r := c.CARollover; r != nil {
+		if c.CABackend != "local" && c.CABackend != "openssl" {
+			return fmt.Errorf("config: ca_rollover is supported with ca_backend \"local\" and \"openssl\", not %q (EJBCA manages its own CA certificates)", c.CABackend)
+		}
+		for name, v := range map[string]string{
+			"ca_rollover.new_ca_cert_file":       r.NewCACertFile,
+			"ca_rollover.new_with_old_cert_file": r.NewWithOldCertFile,
+			"ca_rollover.old_with_new_cert_file": r.OldWithNewCertFile,
+		} {
+			if v == "" {
+				return fmt.Errorf("config: %s is required", name)
+			}
 		}
 	}
 

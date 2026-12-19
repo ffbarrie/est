@@ -102,11 +102,11 @@ func (m *Machine) BootstrapEnroll(ctx context.Context, serverURL string) (*x509.
 	if factory == nil {
 		return nil, ErrNoFactoryIdentity
 	}
-	anchor, err := m.OperatorTrustAnchor()
+	anchors, err := m.OperatorTrustAnchors()
 	if err != nil {
 		return nil, err
 	}
-	if anchor == nil {
+	if len(anchors) == 0 {
 		return nil, ErrNotCommissioned
 	}
 	if serverURL == "" {
@@ -146,7 +146,7 @@ func (m *Machine) BootstrapEnroll(ctx context.Context, serverURL string) (*x509.
 	for _, c := range factoryChain {
 		clientCert.Certificate = append(clientCert.Certificate, c.Raw)
 	}
-	client, err := m.estClient(serverURL, anchor, clientCert)
+	client, err := m.estClient(serverURL, anchors, clientCert)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func (m *Machine) BootstrapEnroll(ctx context.Context, serverURL string) (*x509.
 		return nil, err
 	}
 
-	issued, chain, err := m.acceptOperatorCert(certs, opSE.Public(), serial, anchor)
+	issued, chain, err := m.acceptOperatorCert(certs, opSE.Public(), serial, anchors)
 	if err != nil {
 		return nil, err
 	}
@@ -185,11 +185,11 @@ func (m *Machine) operatorSecureElement() (SecureElement, error) {
 }
 
 // estClient builds an HTTPS client for the operator's EST server. The
-// server is authenticated against the operator trust anchor only (with any
+// server is authenticated against the operator trust anchors only (with any
 // operator intermediates from the commissioning /cacerts response as
 // chain-building help), for the host name or IP in serverURL. clientCert
 // is presented whenever the server asks. No environment proxy is used.
-func (m *Machine) estClient(serverURL string, anchor *x509.Certificate, clientCert tls.Certificate) (*http.Client, error) {
+func (m *Machine) estClient(serverURL string, anchors []*x509.Certificate, clientCert tls.Certificate) (*http.Client, error) {
 	u, err := url.Parse(serverURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("egm: EST server URL must be https://host[:port], got %q", serverURL)
@@ -197,7 +197,9 @@ func (m *Machine) estClient(serverURL string, anchor *x509.Certificate, clientCe
 	host := u.Hostname()
 
 	roots := x509.NewCertPool()
-	roots.AddCert(anchor)
+	for _, a := range anchors {
+		roots.AddCert(a)
+	}
 	var operatorCerts []*x509.Certificate
 	if data, err := os.ReadFile(filepath.Join(m.Dir, OperatorDir, OperatorCACertsFile)); err == nil {
 		if certs, err := parseChain(data); err == nil {
@@ -287,7 +289,7 @@ func postEnroll(ctx context.Context, client *http.Client, serverURL, endpoint st
 // pub, carry the machine's serial as subject serialNumber, be an
 // end-entity certificate, and verify to the operator anchor for TLS client
 // authentication.
-func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.PublicKey, serial string, anchor *x509.Certificate) (*x509.Certificate, []*x509.Certificate, error) {
+func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.PublicKey, serial string, anchors []*x509.Certificate) (*x509.Certificate, []*x509.Certificate, error) {
 	type equaler interface {
 		Equal(x crypto.PublicKey) bool
 	}
@@ -315,7 +317,9 @@ func (m *Machine) acceptOperatorCert(certs []*x509.Certificate, pub crypto.Publi
 		operatorCerts, _ = parseChain(data)
 	}
 	roots := x509.NewCertPool()
-	roots.AddCert(anchor)
+	for _, a := range anchors {
+		roots.AddCert(a)
+	}
 	inter := x509.NewCertPool()
 	for _, c := range append(others, operatorCerts...) {
 		inter.AddCert(c)

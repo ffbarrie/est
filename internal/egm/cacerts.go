@@ -44,9 +44,12 @@ type CACerts struct {
 	// Certs is the /cacerts response, in the order served.
 	Certs []*x509.Certificate
 
-	// Anchor is the self-signed CA certificate among Certs: the candidate
-	// trust anchor the technician must confirm.
-	Anchor *x509.Certificate
+	// Candidates are the self-signed CA certificates among Certs: the
+	// possible trust anchors, one of which the technician must confirm.
+	// Normally one; two while the operator is rolling over its root key
+	// (RFC 7030 §4.1.3), when the operator publishes the fingerprint of
+	// the one to confirm.
+	Candidates []*x509.Certificate
 
 	// ServerChain is the TLS certificate chain the EST server presented.
 	ServerChain []*x509.Certificate
@@ -59,14 +62,10 @@ type CACerts struct {
 	ServerURL string
 }
 
-// Fingerprint returns the SHA-256 fingerprint of the candidate trust
-// anchor in the format `openssl x509 -fingerprint -sha256` prints
-// (uppercase hex pairs separated by colons), which is what an operator
-// would publish for technicians to compare.
-func (c *CACerts) Fingerprint() string { return Fingerprint(c.Anchor) }
-
-// Fingerprint returns the SHA-256 fingerprint of cert's DER encoding as
-// colon-separated uppercase hex.
+// Fingerprint returns the SHA-256 fingerprint of cert's DER encoding in the
+// format `openssl x509 -fingerprint -sha256` prints (uppercase hex pairs
+// separated by colons), which is what an operator publishes for
+// technicians to compare.
 func Fingerprint(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.Raw)
 	h := strings.ToUpper(hex.EncodeToString(sum[:]))
@@ -100,7 +99,7 @@ func FingerprintsEqual(a, b string) bool {
 //
 // Nothing returned here is trusted. The caller must have the candidate
 // anchor confirmed out of band — the technician compares
-// CACerts.Fingerprint() with the fingerprint the operator published — and
+// the Fingerprint of a candidate with the one the operator published — and
 // only then call Machine.InstallOperatorTrust. No enrollment happens over
 // this provisional connection.
 //
@@ -152,7 +151,7 @@ func FetchCACertsProvisional(ctx context.Context, serverURL string) (*CACerts, e
 		return nil, fmt.Errorf("egm: /cacerts Content-Type %q, want application/pkcs7-mime", ct)
 	}
 
-	certs, anchor, err := parseCACertsBody(body)
+	certs, candidates, err := parseCACertsBody(body)
 	if err != nil {
 		return nil, err
 	}
@@ -161,36 +160,36 @@ func FetchCACertsProvisional(ctx context.Context, serverURL string) (*CACerts, e
 	}
 
 	host := u.Hostname()
-	return &CACerts{Certs: certs, Anchor: anchor, ServerChain: serverChain, ServerHost: host,
+	return &CACerts{Certs: certs, Candidates: candidates, ServerChain: serverChain, ServerHost: host,
 		ServerURL: strings.TrimRight(serverURL, "/")}, nil
 }
 
-// parseCACertsBody parses a /cacerts response body and picks the candidate
-// trust anchor. During commissioning the body comes from an
-// *unauthenticated* server, so it is fully attacker-controlled;
-// FuzzParseCACertsBody exercises this path.
-func parseCACertsBody(body []byte) ([]*x509.Certificate, *x509.Certificate, error) {
+// parseCACertsBody parses a /cacerts response body and returns the
+// certificates and the candidate trust anchors: the self-signed CA
+// certificates among them, one normally and two during a root rollover.
+// During commissioning the body comes from an *unauthenticated* server, so
+// it is fully attacker-controlled; FuzzParseCACertsBody exercises this
+// path.
+func parseCACertsBody(body []byte) ([]*x509.Certificate, []*x509.Certificate, error) {
 	certs, err := parseCertsOnlyBody(body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egm: /cacerts: %w", err)
 	}
 
-	var anchors []*x509.Certificate
+	var candidates []*x509.Certificate
 	for _, c := range certs {
 		if c.IsCA && isSelfSigned(c) {
-			anchors = append(anchors, c)
+			candidates = append(candidates, c)
 		}
 	}
-	switch len(anchors) {
+	switch len(candidates) {
 	case 0:
 		return nil, nil, errors.New("egm: /cacerts contains no self-signed CA certificate to use as a trust anchor")
-	case 1:
+	case 1, 2: // two: the old and new root during a rollover
 	default:
-		// RFC 7030 §4.1.3 root key rollover (OldWithNew/NewWithOld) would
-		// serve several; not supported yet.
-		return nil, nil, fmt.Errorf("egm: /cacerts contains %d self-signed CA certificates; root rollover is not supported yet", len(anchors))
+		return nil, nil, fmt.Errorf("egm: /cacerts contains %d self-signed CA certificates; at most two (a root rollover) are expected", len(candidates))
 	}
-	return certs, anchors[0], nil
+	return certs, candidates, nil
 }
 
 // parseCertsOnlyBody decodes an EST certs-only response body: base64 (RFC
@@ -218,15 +217,31 @@ func isSelfSigned(c *x509.Certificate) bool {
 // from now on (RFC 7030 §4.1.3), so an anchor that can't do that is
 // refused rather than stored.
 //
+// During a root rollover the server offers two roots. The confirmed one
+// is the anchor; the other is trusted as well only if the confirmed root
+// vouches for it with a link certificate (as UpdateOperatorTrust requires
+// later on), and is otherwise ignored.
+//
 // It refuses (ErrExists) to replace an installed anchor: on a real
 // machine that takes a RAM clear and re-commissioning.
 func (m *Machine) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string) error {
-	if !FingerprintsEqual(cc.Fingerprint(), confirmedFingerprint) {
-		return fmt.Errorf("%w: served %s, confirmed %s", ErrFingerprintMismatch, cc.Fingerprint(), confirmedFingerprint)
+	var confirmed *x509.Certificate
+	var offered []string
+	for _, c := range cc.Candidates {
+		offered = append(offered, Fingerprint(c))
+		if FingerprintsEqual(Fingerprint(c), confirmedFingerprint) {
+			confirmed = c
+		}
 	}
+	if confirmed == nil {
+		return fmt.Errorf("%w: served %s, confirmed %s", ErrFingerprintMismatch, strings.Join(offered, " and "), confirmedFingerprint)
+	}
+	anchors := append([]*x509.Certificate{confirmed}, findNewAnchors(cc.Certs, []*x509.Certificate{confirmed}, time.Now())...)
 
 	roots := x509.NewCertPool()
-	roots.AddCert(cc.Anchor)
+	for _, a := range anchors {
+		roots.AddCert(a)
+	}
 	inter := x509.NewCertPool()
 	for _, c := range append(append([]*x509.Certificate{}, cc.ServerChain[1:]...), cc.Certs...) {
 		inter.AddCert(c)
@@ -257,11 +272,12 @@ func (m *Machine) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string)
 		}
 	}
 	// Written last: its presence marks the machine as commissioned.
-	return writeNew(anchorPath, chainPEMOf([]*x509.Certificate{cc.Anchor}), 0o644)
+	return writeNew(anchorPath, chainPEMOf(anchors), 0o644)
 }
 
-// OperatorTrustAnchor returns the installed operator trust anchor, or nil
-// if the machine hasn't been commissioned yet.
+// OperatorTrustAnchor returns the operator trust anchor confirmed at
+// commissioning, or nil if the machine hasn't been commissioned yet.
+// OperatorTrustAnchors also includes roots adopted through a rollover.
 func (m *Machine) OperatorTrustAnchor() (*x509.Certificate, error) {
 	data, err := os.ReadFile(filepath.Join(m.Dir, OperatorDir, OperatorTrustAnchorFile))
 	if errors.Is(err, os.ErrNotExist) {

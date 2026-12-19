@@ -27,6 +27,9 @@ func (s *Server) handleCACerts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// During a root rollover: the new root and both link certificates
+	// after the current CA (RFC 7030 §4.1.3).
+	certs = append(certs[:len(certs):len(certs)], s.RolloverCerts...)
 
 	der, err := pkcs7.EncodeCertsOnly(certs)
 	if err != nil {

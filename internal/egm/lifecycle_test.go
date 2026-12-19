@@ -27,10 +27,11 @@ func TestReenroll(t *testing.T) {
 	m := enrolledMachine(t, est, vendor)
 	keyBefore, _ := os.ReadFile(m.OperatorKeyPath())
 
-	old, renewed, err := m.Reenroll(context.Background(), "")
+	res, err := m.Reenroll(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Reenroll: %v", err)
 	}
+	old, renewed := res.Old, res.Renewed
 	if old.Equal(renewed) || renewed.Subject.String() != old.Subject.String() {
 		t.Errorf("old=%q renewed=%q, want a new certificate for the same subject", old.Subject, renewed.Subject)
 	}
@@ -61,7 +62,7 @@ func TestReenroll(t *testing.T) {
 	}
 
 	// And the renewed identity renews again.
-	if _, _, err := m.Reenroll(context.Background(), ""); err != nil {
+	if _, err := m.Reenroll(context.Background(), ""); err != nil {
 		t.Errorf("second Reenroll: %v", err)
 	}
 }
@@ -76,7 +77,7 @@ func TestReenroll_FailureKeepsCurrentIdentity(t *testing.T) {
 
 	for _, mode := range []string{"refuse", "wrong-key", "pending"} {
 		est.setMode(mode)
-		if _, _, err := m.Reenroll(context.Background(), ""); err == nil {
+		if _, err := m.Reenroll(context.Background(), ""); err == nil {
 			t.Fatalf("%s: expected error", mode)
 		}
 		certNow, _ := os.ReadFile(filepath.Join(m.Dir, OperatorDir, OperatorCertFile))
@@ -91,10 +92,11 @@ func TestReenroll_FailureKeepsCurrentIdentity(t *testing.T) {
 	}
 
 	est.setMode("")
-	_, renewed, err := m.Reenroll(context.Background(), "")
+	res, err := m.Reenroll(context.Background(), "")
 	if err != nil {
 		t.Fatalf("retry: %v", err)
 	}
+	renewed := res.Renewed
 	if keyNow, _ := os.ReadFile(m.OperatorKeyPath()); string(keyNow) != string(pendingKey) {
 		t.Error("retry did not reuse the pending key")
 	}
@@ -108,7 +110,7 @@ func TestReenroll_Preconditions(t *testing.T) {
 	est := newFakeEST(t, vendor)
 	m := factoryMachine(t, vendor, "AG-1")
 	commission(t, m, est)
-	if _, _, err := m.Reenroll(context.Background(), ""); !errors.Is(err, ErrNotEnrolled) {
+	if _, err := m.Reenroll(context.Background(), ""); !errors.Is(err, ErrNotEnrolled) {
 		t.Errorf("err = %v, want ErrNotEnrolled", err)
 	}
 }

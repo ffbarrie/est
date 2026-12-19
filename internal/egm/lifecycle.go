@@ -37,7 +37,39 @@ var ErrNotEnrolled = errors.New("egm: machine has no operator certificate (run e
 //
 // estd does not revoke the previous certificate on renewal; it stays valid
 // until it expires, but the machine no longer holds its key.
-func (m *Machine) Reenroll(ctx context.Context, serverURL string) (old, renewed *x509.Certificate, err error) {
+//
+// Before renewing, the machine checks /cacerts for a root rollover and
+// adopts a new root its current anchors vouch for (UpdateOperatorTrust).
+// That check never blocks renewal: if it fails, the error is reported in
+// Renewal.TrustUpdateErr and the renewal goes ahead.
+func (m *Machine) Reenroll(ctx context.Context, serverURL string) (*Renewal, error) {
+	cur, err := m.OperatorCertificate()
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return nil, ErrNotEnrolled
+	}
+	res := &Renewal{}
+	res.AdoptedAnchors, res.TrustUpdateErr = m.UpdateOperatorTrust(ctx, serverURL)
+	if res.Old, res.Renewed, err = m.reenroll(ctx, serverURL); err != nil {
+		// res still says whether a new root was adopted.
+		return res, err
+	}
+	return res, nil
+}
+
+// Renewal is the result of Reenroll. It is returned even when the renewal
+// itself fails, since the rollover check before it may have succeeded.
+type Renewal struct {
+	Old, Renewed *x509.Certificate
+	// AdoptedAnchors are new operator roots adopted before renewing.
+	AdoptedAnchors []*x509.Certificate
+	// TrustUpdateErr is why the rollover check failed, if it did.
+	TrustUpdateErr error
+}
+
+func (m *Machine) reenroll(ctx context.Context, serverURL string) (old, renewed *x509.Certificate, err error) {
 	old, err = m.OperatorCertificate()
 	if err != nil {
 		return nil, nil, err
@@ -49,11 +81,11 @@ func (m *Machine) Reenroll(ctx context.Context, serverURL string) (old, renewed 
 	if err != nil {
 		return nil, nil, err
 	}
-	anchor, err := m.OperatorTrustAnchor()
+	anchors, err := m.OperatorTrustAnchors()
 	if err != nil {
 		return nil, nil, err
 	}
-	if anchor == nil {
+	if len(anchors) == 0 {
 		return nil, nil, ErrNotCommissioned
 	}
 	if serverURL == "" {
@@ -105,7 +137,7 @@ func (m *Machine) Reenroll(ctx context.Context, serverURL string) (old, renewed 
 	for _, c := range chain {
 		clientCert.Certificate = append(clientCert.Certificate, c.Raw)
 	}
-	client, err := m.estClient(serverURL, anchor, clientCert)
+	client, err := m.estClient(serverURL, anchors, clientCert)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -113,7 +145,7 @@ func (m *Machine) Reenroll(ctx context.Context, serverURL string) (old, renewed 
 	if err != nil {
 		return nil, nil, err
 	}
-	renewed, newChain, err := m.acceptOperatorCert(certs, newSE.Public(), serial, anchor)
+	renewed, newChain, err := m.acceptOperatorCert(certs, newSE.Public(), serial, anchors)
 	if err != nil {
 		return nil, nil, err
 	}
