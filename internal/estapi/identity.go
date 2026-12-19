@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 )
 
@@ -40,13 +41,21 @@ func identitiesMatch(peer *x509.Certificate, csr *x509.CertificateRequest) bool 
 	if peer.Subject.SerialNumber != csr.Subject.SerialNumber {
 		return false
 	}
-	return sanSet(peer.DNSNames, peer.IPAddresses, peer.EmailAddresses, peer.URIs) ==
-		sanSet(csr.DNSNames, csr.IPAddresses, csr.EmailAddresses, csr.URIs)
+	return slices.Equal(
+		sanSet(peer.DNSNames, peer.IPAddresses, peer.EmailAddresses, peer.URIs),
+		sanSet(csr.DNSNames, csr.IPAddresses, csr.EmailAddresses, csr.URIs))
 }
 
-// sanSet renders a certificate's/CSR's SAN fields as a single, order- and
-// duplicate-insensitive string for equality comparison.
-func sanSet(dnsNames []string, ips []net.IP, emails []string, uris []*url.URL) string {
+// sanSet returns a certificate's/CSR's SAN entries, each tagged with its
+// type, sorted so that comparison is order-insensitive. Duplicates are
+// kept, so they count: {a, a} does not equal {a}.
+//
+// Compare the results with slices.Equal, element by element. Joining the
+// entries into one string with a separator would be ambiguous: crypto/x509
+// accepts control characters such as a newline inside a dNSName, so one
+// crafted entry could render the same as two genuine ones (see
+// TestIdentitiesMatch_SANEntriesNotConfusable).
+func sanSet(dnsNames []string, ips []net.IP, emails []string, uris []*url.URL) []string {
 	var items []string
 	for _, d := range dnsNames {
 		items = append(items, "dns:"+d)
@@ -61,9 +70,5 @@ func sanSet(dnsNames []string, ips []net.IP, emails []string, uris []*url.URL) s
 		items = append(items, "uri:"+u.String())
 	}
 	sort.Strings(items)
-	out := ""
-	for _, it := range items {
-		out += it + "\n"
-	}
-	return out
+	return items
 }

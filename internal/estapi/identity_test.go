@@ -1,10 +1,14 @@
 package estapi
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"net"
 	"net/url"
+	"slices"
 	"testing"
 )
 
@@ -109,7 +113,7 @@ func TestIdentitiesMatch(t *testing.T) {
 func TestSanSet_OrderAndDuplicateSensitivity(t *testing.T) {
 	a := sanSet([]string{"a.example.test", "b.example.test"}, nil, nil, nil)
 	b := sanSet([]string{"b.example.test", "a.example.test"}, nil, nil, nil)
-	if a != b {
+	if !slices.Equal(a, b) {
 		t.Errorf("sanSet not order-insensitive:\n a=%q\n b=%q", a, b)
 	}
 
@@ -119,7 +123,7 @@ func TestSanSet_OrderAndDuplicateSensitivity(t *testing.T) {
 	// treating duplicates as equivalent to a single occurrence.
 	single := sanSet([]string{"a.example.test"}, nil, nil, nil)
 	duplicated := sanSet([]string{"a.example.test", "a.example.test"}, nil, nil, nil)
-	if single == duplicated {
+	if slices.Equal(single, duplicated) {
 		t.Error("sanSet treated a duplicated entry as equivalent to a single occurrence")
 	}
 }
@@ -142,5 +146,44 @@ func TestIdentitiesMatch_SubjectSerialNumber(t *testing.T) {
 				t.Errorf("identitiesMatch = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestIdentitiesMatch_SANEntriesNotConfusable guards the SAN comparison
+// against entries that embed the comparison's own separator. crypto/x509
+// accepts a dNSName containing a newline (IA5String allows control
+// characters), so a CSR asking for the single name "a.example.test\ndns:b.example.test"
+// must not match a certificate holding the two names a.example.test and
+// b.example.test — nor the reverse. It also checks duplicates count.
+func TestIdentitiesMatch_SANEntriesNotConfusable(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := pkix.Name{CommonName: "client01.example.test"}
+	glued := "a.example.test\ndns:b.example.test"
+
+	// Prove the crafted name survives a real CSR round trip, so the case
+	// below is reachable from the wire and not just a hand-built struct.
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject, DNSNames: []string{glued}}, key)
+	if err != nil {
+		t.Skipf("crypto/x509 refuses to encode the crafted name (%v); nothing to guard", err)
+	}
+	gluedCSR, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		t.Skipf("crypto/x509 refuses to parse the crafted name (%v); nothing to guard", err)
+	}
+
+	two := []string{"a.example.test", "b.example.test"}
+	if identitiesMatch(&x509.Certificate{Subject: subject, DNSNames: two}, gluedCSR) {
+		t.Error("one glued SAN matched two separate SANs")
+	}
+	if identitiesMatch(&x509.Certificate{Subject: subject, DNSNames: gluedCSR.DNSNames},
+		&x509.CertificateRequest{Subject: subject, DNSNames: two}) {
+		t.Error("two separate SANs matched one glued SAN")
+	}
+	if identitiesMatch(&x509.Certificate{Subject: subject, DNSNames: []string{"a.example.test"}},
+		&x509.CertificateRequest{Subject: subject, DNSNames: []string{"a.example.test", "a.example.test"}}) {
+		t.Error("duplicated SAN matched a single SAN")
 	}
 }
