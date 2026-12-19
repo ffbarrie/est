@@ -20,10 +20,12 @@ import (
 	"github.com/ffbarrie/est/internal/config"
 )
 
-// loadRollover reads cfg.CARollover and checks it links to the current CA.
-// A misconfigured rollover is a startup error: serving unrelated
-// "new roots" would teach the fleet nothing, or the wrong thing.
-func loadRollover(cfg *config.Config, cas *caSetup) (*ca.Rollover, error) {
+// loadRollover reads cfg.CARollover, works out the phase from ca_cert_file
+// (the old root: prepare; the new root: cutover) and checks everything a
+// machine depends on in that phase. A misconfigured rollover is a startup
+// error: it would teach the fleet nothing, the wrong thing, or lock part
+// of it out.
+func loadRollover(cfg *config.Config, cas *caSetup) (*ca.Rollover, ca.RolloverPhase, error) {
 	r := cfg.CARollover
 	read := func(path, what string) (*x509.Certificate, error) {
 		c, err := readCertFile(path)
@@ -35,18 +37,82 @@ func loadRollover(cfg *config.Config, cas *caSetup) (*ca.Rollover, error) {
 	var ro ca.Rollover
 	var err error
 	if ro.NewWithNew, err = read(r.NewCACertFile, "new_ca_cert_file"); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if ro.NewWithOld, err = read(r.NewWithOldCertFile, "new_with_old_cert_file"); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if ro.OldWithNew, err = read(r.OldWithNewCertFile, "old_with_new_cert_file"); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if err := ca.CheckRollover(cas.caCert, &ro); err != nil {
-		return nil, fmt.Errorf("ca_rollover: %w", err)
+	phase, err := ca.CheckRolloverPhase(cas.caCert, &ro)
+	if err != nil {
+		return nil, 0, fmt.Errorf("ca_rollover (%s phase): %w", phase, err)
 	}
-	return &ro, nil
+	if err := checkRolloverServerChain(cfg.ServerCertFile, &ro); err != nil {
+		return nil, 0, fmt.Errorf("ca_rollover: %w", err)
+	}
+	if phase == ca.RolloverCutover {
+		if err := checkCutoverClientCAs(cfg.ClientCAFiles, &ro); err != nil {
+			return nil, 0, fmt.Errorf("ca_rollover (cutover phase): %w", err)
+		}
+	}
+	return &ro, phase, nil
+}
+
+// checkRolloverServerChain: machines authenticate estd with the roots they
+// trust, and a machine that hasn't adopted the new root yet trusts only
+// the old one. If estd's TLS certificate is issued by the new root, its
+// chain must include NewWithOld, or those machines couldn't connect —
+// not even to fetch /cacerts and adopt the new root.
+func checkRolloverServerChain(serverCertFile string, r *ca.Rollover) error {
+	data, err := os.ReadFile(serverCertFile)
+	if err != nil {
+		return fmt.Errorf("read server_cert_file: %w", err)
+	}
+	chain, err := parsePEMCerts(data)
+	if err != nil {
+		return fmt.Errorf("server_cert_file %s: %w", serverCertFile, err)
+	}
+	if chain[0].CheckSignatureFrom(r.NewWithNew) != nil {
+		return nil // not issued by the new root: machines trusting the old one are unaffected
+	}
+	for _, c := range chain[1:] {
+		if c.Equal(r.NewWithOld) {
+			return nil
+		}
+	}
+	return fmt.Errorf("server_cert_file %s is issued by the new root but its chain lacks NewWithOld "+
+		"(ca_rollover.new_with_old_cert_file): machines that haven't adopted the new root couldn't authenticate estd; "+
+		"append it to the file", serverCertFile)
+}
+
+// checkCutoverClientCAs: after cutover, client_ca_files must trust both
+// roots — the old one for machines still holding a certificate issued
+// before the cutover, the new one for every certificate issued since.
+func checkCutoverClientCAs(files []string, r *ca.Rollover) error {
+	var haveOld, haveNew bool
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return fmt.Errorf("read client_ca_files: %w", err)
+		}
+		certs, err := parsePEMCerts(data)
+		if err != nil {
+			return fmt.Errorf("client_ca_files %s: %w", f, err)
+		}
+		for _, c := range certs {
+			haveOld = haveOld || r.IsOldRoot(c)
+			haveNew = haveNew || r.IsNewRoot(c)
+		}
+	}
+	switch {
+	case !haveNew:
+		return fmt.Errorf("client_ca_files does not include the new root %q: machines couldn't authenticate with the certificates estd now issues; add the new root's certificate", r.NewWithNew.Subject)
+	case !haveOld:
+		return fmt.Errorf("client_ca_files no longer includes the old root %q: machines still holding a certificate issued before the cutover couldn't renew; keep it until those certificates have expired", r.OldWithNew.Subject)
+	}
+	return nil
 }
 
 func readCertFile(path string) (*x509.Certificate, error) {
@@ -184,6 +250,11 @@ func rollover(configPath, caKeyPath, outDir, cn string, years int, stdout io.Wri
 		names["newWithNew"], names["newWithOld"], names["oldWithNew"])
 	fmt.Fprintln(stdout, "\nMachines adopt the new root at their next `egm reenroll` (or `egm cacerts-update`).")
 	fmt.Fprintln(stdout, "Machines commissioned from now on confirm the current root's fingerprint, as before.")
+	fmt.Fprintln(stdout, "\nLater, to cut over to the new root (see README, Root CA key rollover):")
+	fmt.Fprintf(stdout, "  - point ca_cert_file and ca_key_file at %s and %s, keeping ca_rollover as it is\n", names["newWithNew"], names["key"])
+	fmt.Fprintf(stdout, "  - add %s to client_ca_files, keeping the current root there\n", names["newWithNew"])
+	fmt.Fprintf(stdout, "  - if estd's TLS certificate is issued by the new root, append %s to server_cert_file\n", names["newWithOld"])
+	fmt.Fprintln(stdout, "  - publish the new root's fingerprint for commissioning; restart estd")
 	return nil
 }
 

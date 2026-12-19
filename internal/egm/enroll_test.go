@@ -36,6 +36,14 @@ type fakeEST struct {
 
 	extraCACerts []*x509.Certificate // served after op.cert from /cacerts (rollover)
 
+	// After cutover (see cutover): the CA issuing certificates, what
+	// /cacerts serves instead of op.cert + extraCACerts, the TLS
+	// certificate, and the extra root trusted for client certificates.
+	issuer     *testCA
+	cacerts    []*x509.Certificate
+	tlsCert    tls.Certificate
+	clientRoot *x509.Certificate
+
 	reenrollPeers []*x509.Certificate // client certificates seen on /simplereenroll
 }
 
@@ -45,14 +53,17 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		mode, extra := f.mode, f.extraCACerts
+		mode, served := f.mode, append([]*x509.Certificate{f.op.cert}, f.extraCACerts...)
+		if f.cacerts != nil {
+			served = f.cacerts
+		}
 		f.mu.Unlock()
 		if mode == "cacerts-down" {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", pkcs7CT)
-		w.Write(b64(certsOnly(append([]*x509.Certificate{f.op.cert}, extra...)...)))
+		w.Write(b64(certsOnly(served...)))
 	})
 	enroll := func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -86,7 +97,10 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		}
 		if strings.HasSuffix(r.URL.Path, "/simplereenroll") {
 			// Renewal: only an operator-issued certificate, same identity.
-			if peer.CheckSignatureFrom(f.op.cert) != nil {
+			f.mu.Lock()
+			clientRoot := f.clientRoot
+			f.mu.Unlock()
+			if peer.CheckSignatureFrom(f.op.cert) != nil && (clientRoot == nil || peer.CheckSignatureFrom(clientRoot) != nil) {
 				http.Error(w, "re-enrollment requires an operator-issued certificate", http.StatusForbidden)
 				return
 			}
@@ -109,6 +123,11 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 		}
 
 		pub, serial, issuer := csr.PublicKey, csr.Subject.SerialNumber, f.op
+		f.mu.Lock()
+		if f.issuer != nil {
+			issuer = *f.issuer
+		}
+		f.mu.Unlock()
 		switch mode {
 		case "wrong-key":
 			other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -139,13 +158,25 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 	mux.HandleFunc("/.well-known/est/simplereenroll", enroll)
 
 	ts := httptest.NewUnstartedServer(mux)
-	pool := x509.NewCertPool()
-	pool.AddCert(vendorRoot.cert)
-	pool.AddCert(f.op.cert)
+	f.tlsCert = f.op.serverCert(t)
 	ts.TLS = &tls.Config{
-		Certificates: []tls.Certificate{f.op.serverCert(t)},
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		ClientCAs:    pool,
+		// Rebuilt per connection so cutover can change the server
+		// certificate and the trusted client roots mid-test.
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			pool := x509.NewCertPool()
+			pool.AddCert(vendorRoot.cert)
+			pool.AddCert(f.op.cert)
+			if f.clientRoot != nil {
+				pool.AddCert(f.clientRoot)
+			}
+			return &tls.Config{
+				Certificates: []tls.Certificate{f.tlsCert},
+				ClientAuth:   tls.VerifyClientCertIfGiven,
+				ClientCAs:    pool,
+			}, nil
+		},
 	}
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
@@ -154,6 +185,24 @@ func newFakeEST(t *testing.T, vendorRoot testCA) *fakeEST {
 }
 
 func (f *fakeEST) setMode(m string) { f.mu.Lock(); f.mode = m; f.mu.Unlock() }
+
+// cutover switches the fake server to issuing from next, as estd does in
+// the cutover phase of a root rollover: /cacerts serves next and both
+// links, the TLS certificate comes from next with NewWithOld in its chain
+// (if withNWO), and certificates from either root may renew.
+func (f *fakeEST) cutover(t *testing.T, next testCA, withNWO bool) {
+	t.Helper()
+	nwo, own := linkCert(t, next, f.op), linkCert(t, f.op, next)
+	tc := next.serverCert(t)
+	tc.Certificate = tc.Certificate[:1]
+	if withNWO {
+		tc.Certificate = append(tc.Certificate, nwo.Raw)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.issuer, f.clientRoot, f.tlsCert = &next, next.cert, tc
+	f.cacerts = []*x509.Certificate{next.cert, nwo, own}
+}
 
 // factoryMachine creates a machine with a factory identity from a
 // two-tier vendor PKI (root -> issuing -> machine).
