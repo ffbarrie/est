@@ -17,10 +17,6 @@ const (
 	// maxCSRBodyBytes caps the base64-encoded request body EST clients may
 	// send to /simpleenroll and /simplereenroll.
 	maxCSRBodyBytes = 64 * 1024
-
-	// mimeLineLength is the standard base64 MIME line length (RFC 2045),
-	// used when wrapping base64 responses.
-	mimeLineLength = 76
 )
 
 // decodeCSRBody reads a base64-encoded, DER-encoded PKCS#10 CSR from an EST
@@ -75,23 +71,18 @@ func writePKCS7Response(w http.ResponseWriter, der []byte) {
 	writeBase64Response(w, contentTypePKCS7Mime, der)
 }
 
-// writeBase64Response writes der as a base64-encoded, MIME-wrapped
-// (76 chars/line, CRLF) response body with the given content-type. No
-// Content-Transfer-Encoding header is sent: RFC 8951 §3 retires that
-// header from the spec text in favor of plain base64 [RFC4648], and
-// requires any value in it to be ignored.
+// writeBase64Response writes der as a single line of base64 (RFC 4648 §4,
+// no line breaks, no trailing newline) with the given content-type.
+//
+// RFC 8951 §3 makes the payload plain RFC 4648 base64 and retires
+// Content-Transfer-Encoding (any value MUST be ignored, so none is sent).
+// RFC 4648 §3.1 forbids line feeds unless the referring spec asks for
+// them, and RFC 8951 §3.1 only asks receivers to tolerate whitespace —
+// senders needn't add any. MIME-style 76-column CRLF wrapping (what this
+// server used to send) broke strict decoders such as GNU `base64 -d`;
+// unwrapped output is accepted by strict and tolerant clients alike.
 func writeBase64Response(w http.ResponseWriter, contentType string, der []byte) {
-	encoded := base64.StdEncoding.EncodeToString(der)
-
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(http.StatusOK)
-
-	for i := 0; i < len(encoded); i += mimeLineLength {
-		end := i + mimeLineLength
-		if end > len(encoded) {
-			end = len(encoded)
-		}
-		io.WriteString(w, encoded[i:end])
-		io.WriteString(w, "\r\n")
-	}
+	io.WriteString(w, base64.StdEncoding.EncodeToString(der))
 }

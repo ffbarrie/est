@@ -501,8 +501,12 @@ base64 op.csr | curl --cacert .devcerts/ca.crt \
   --cert .devcerts/machines/AG-000123/factory/idevid-chain.pem \
   --key .devcerts/machines/AG-000123/factory/idevid.key \
   -H 'Content-Type: application/pkcs10' --data-binary @- \
-  https://localhost:8443/.well-known/est/simpleenroll
+  https://localhost:8443/.well-known/est/simpleenroll | base64 -d | openssl pkcs7 -inform DER -print_certs
 ```
+
+Responses are a single line of base64 (RFC 8951 §3 / RFC 4648, no line breaks), so strict decoders such as
+GNU `base64 -d` accept them as they are. estd still accepts request bodies with line breaks (CRLF or LF),
+which RFC 8951 §3.1 asks receivers to tolerate.
 
 ## Running via Docker
 

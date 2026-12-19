@@ -171,7 +171,7 @@ func (f vendorFixture) post(t *testing.T, endpoint string, cert *x509.Certificat
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, nil
 	}
-	der, err := base64.StdEncoding.DecodeString(stripWhitespace(string(body)))
+	der, err := base64.StdEncoding.Strict().DecodeString(string(body))
 	if err != nil {
 		t.Fatalf("base64 decode: %v", err)
 	}
