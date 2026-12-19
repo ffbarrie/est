@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,16 +19,28 @@ import (
 	"time"
 
 	"github.com/ffbarrie/est/internal/ca"
+	opensslca "github.com/ffbarrie/est/internal/ca/openssl"
 	"github.com/ffbarrie/est/internal/config"
 )
+
+// rolloverSetup is a loaded and checked ca_rollover.
+type rolloverSetup struct {
+	r     *ca.Rollover
+	phase ca.RolloverPhase
+
+	// After cutover: the old root's key (local backend, when revocation
+	// is published) and its openssl CA (openssl backend).
+	oldKey     crypto.Signer
+	oldOpenSSL *opensslca.CA
+}
 
 // loadRollover reads cfg.CARollover, works out the phase from ca_cert_file
 // (the old root: prepare; the new root: cutover) and checks everything a
 // machine depends on in that phase. A misconfigured rollover is a startup
 // error: it would teach the fleet nothing, the wrong thing, or lock part
 // of it out.
-func loadRollover(cfg *config.Config, cas *caSetup) (*ca.Rollover, ca.RolloverPhase, error) {
-	r := cfg.CARollover
+func loadRollover(cfg *config.Config, cas *caSetup) (*rolloverSetup, error) {
+	rc := cfg.CARollover
 	read := func(path, what string) (*x509.Certificate, error) {
 		c, err := readCertFile(path)
 		if err != nil {
@@ -34,30 +48,73 @@ func loadRollover(cfg *config.Config, cas *caSetup) (*ca.Rollover, ca.RolloverPh
 		}
 		return c, nil
 	}
-	var ro ca.Rollover
+	ro := &rolloverSetup{r: &ca.Rollover{}}
+	r := ro.r
 	var err error
-	if ro.NewWithNew, err = read(r.NewCACertFile, "new_ca_cert_file"); err != nil {
-		return nil, 0, err
+	if r.NewWithNew, err = read(rc.NewCACertFile, "new_ca_cert_file"); err != nil {
+		return nil, err
 	}
-	if ro.NewWithOld, err = read(r.NewWithOldCertFile, "new_with_old_cert_file"); err != nil {
-		return nil, 0, err
+	if r.NewWithOld, err = read(rc.NewWithOldCertFile, "new_with_old_cert_file"); err != nil {
+		return nil, err
 	}
-	if ro.OldWithNew, err = read(r.OldWithNewCertFile, "old_with_new_cert_file"); err != nil {
-		return nil, 0, err
+	if r.OldWithNew, err = read(rc.OldWithNewCertFile, "old_with_new_cert_file"); err != nil {
+		return nil, err
 	}
-	phase, err := ca.CheckRolloverPhase(cas.caCert, &ro)
-	if err != nil {
-		return nil, 0, fmt.Errorf("ca_rollover (%s phase): %w", phase, err)
-	}
-	if err := checkRolloverServerChain(cfg.ServerCertFile, &ro); err != nil {
-		return nil, 0, fmt.Errorf("ca_rollover: %w", err)
-	}
-	if phase == ca.RolloverCutover {
-		if err := checkCutoverClientCAs(cfg.ClientCAFiles, &ro); err != nil {
-			return nil, 0, fmt.Errorf("ca_rollover (cutover phase): %w", err)
+
+	cutover := r.NewWithNew.Equal(cas.caCert)
+	switch {
+	case cutover && rc.OldCACertFile == "":
+		return nil, errors.New("ca_rollover (cutover phase): old_ca_cert_file is required: /cacerts keeps serving the old root and its revocations are published under it")
+	case cutover:
+		if r.OldWithOld, err = read(rc.OldCACertFile, "old_ca_cert_file"); err != nil {
+			return nil, err
 		}
+	case rc.OldCACertFile != "" || rc.OldCAKeyFile != "" || rc.OldOpenSSLConfigFile != "" || rc.OldOCSPResponderCertFile != "":
+		slog.Warn("ca_rollover: old_* settings apply after cutover; ignored while ca_cert_file is still the old root")
 	}
-	return &ro, phase, nil
+
+	if ro.phase, err = ca.CheckRolloverPhase(cas.caCert, r); err != nil {
+		return nil, fmt.Errorf("ca_rollover (%s phase): %w", ro.phase, err)
+	}
+	if err := checkRolloverServerChain(cfg.ServerCertFile, r); err != nil {
+		return nil, fmt.Errorf("ca_rollover: %w", err)
+	}
+	if ro.phase != ca.RolloverCutover {
+		return ro, nil
+	}
+	if err := checkCutoverClientCAs(cfg.ClientCAFiles, r); err != nil {
+		return nil, fmt.Errorf("ca_rollover (cutover phase): %w", err)
+	}
+
+	switch cfg.CABackend {
+	case "local":
+		// Only needed to publish the old root's revocations.
+		if cfg.Revocation == nil {
+			break
+		}
+		if rc.OldCAKeyFile == "" {
+			return nil, errors.New("ca_rollover (cutover phase): old_ca_key_file is required with revocation: the old root's CRL and OCSP responses are still signed with its key")
+		}
+		oldCert, oldKey, err := ca.LoadCAKeyPair(rc.OldCACertFile, rc.OldCAKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("ca_rollover: %w", err)
+		}
+		if !sameKey(oldCert.PublicKey, oldKey.Public()) {
+			return nil, errors.New("ca_rollover: old_ca_key_file does not match old_ca_cert_file")
+		}
+		ro.oldKey = oldKey
+	case "openssl":
+		if rc.OldOpenSSLConfigFile == "" {
+			return nil, errors.New("ca_rollover (cutover phase): old_openssl_config_file is required: revocations of certificates issued before the cutover go to the old root's openssl CA")
+		}
+		ro.oldOpenSSL = opensslca.NewCA(cfg.OpenSSLCA.OpenSSLPath, rc.OldOpenSSLConfigFile, r.OldWithOld, cfg.OpenSSLCA.ExtensionsSection)
+	}
+	return ro, nil
+}
+
+func sameKey(a, b crypto.PublicKey) bool {
+	k, ok := a.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && k.Equal(b)
 }
 
 // checkRolloverServerChain: machines authenticate estd with the roots they

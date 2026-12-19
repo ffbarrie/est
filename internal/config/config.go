@@ -101,6 +101,28 @@ type CARolloverConfig struct {
 	NewWithOldCertFile string `json:"new_with_old_cert_file"`
 	// OldWithNewCertFile certifies the current root's key with the new one.
 	OldWithNewCertFile string `json:"old_with_new_cert_file"`
+
+	// The rest is for the cutover phase (ca_cert_file is the new root),
+	// and ignored before it.
+
+	// OldCACertFile is the old root's certificate. Required after cutover:
+	// /cacerts keeps serving it until it's retired (RFC 7030 §4.1.3), and
+	// its revocations are still published under it.
+	OldCACertFile string `json:"old_ca_cert_file,omitempty"`
+	// OldCAKeyFile is the old root's key (local backend), for signing the
+	// old root's CRL and OCSP responses after cutover. Required then when
+	// revocation is configured.
+	OldCAKeyFile string `json:"old_ca_key_file,omitempty"`
+	// OldOpenSSLConfigFile is the old root's openssl CA configuration
+	// (openssl backend). Required after cutover: revocations of
+	// certificates issued before it go to that CA, which also produces the
+	// old root's CRL.
+	OldOpenSSLConfigFile string `json:"old_openssl_config_file,omitempty"`
+	// OldOCSPResponderCertFile and OldOCSPResponderKeyFile are a delegated
+	// OCSP responder issued by the old root (openssl backend; optional).
+	// Without one, OCSP about pre-cutover certificates answers unauthorized.
+	OldOCSPResponderCertFile string `json:"old_ocsp_responder_cert_file,omitempty"`
+	OldOCSPResponderKeyFile  string `json:"old_ocsp_responder_key_file,omitempty"`
 }
 
 // RevocationConfig configures CRL and OCSP publishing (internal/revocation).
@@ -372,6 +394,15 @@ func (c *Config) Validate() error {
 			if v == "" {
 				return fmt.Errorf("config: %s is required", name)
 			}
+		}
+		if r.OldCAKeyFile != "" && c.CABackend != "local" {
+			return errors.New("config: ca_rollover.old_ca_key_file is for the local backend; with openssl use old_openssl_config_file")
+		}
+		if (r.OldOpenSSLConfigFile != "" || r.OldOCSPResponderCertFile != "" || r.OldOCSPResponderKeyFile != "") && c.CABackend != "openssl" {
+			return errors.New("config: ca_rollover.old_openssl_config_file and old_ocsp_responder_* are for the openssl backend")
+		}
+		if (r.OldOCSPResponderCertFile == "") != (r.OldOCSPResponderKeyFile == "") {
+			return errors.New("config: ca_rollover.old_ocsp_responder_cert_file and old_ocsp_responder_key_file must be set together")
 		}
 	}
 

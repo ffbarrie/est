@@ -87,6 +87,28 @@ func TestRevokeAndGenerateCRL(t *testing.T) {
 	}
 }
 
+// TestRevokeCertificate_ForeignCertSkipped: a certificate another CA issued
+// is not recorded in this CA's database (openssl would record it, and put
+// it on this CA's CRL).
+func TestRevokeCertificate_ForeignCertSkipped(t *testing.T) {
+	c, other := newTestCA(t), newTestCA(t)
+	foreign := issueTestCert(t, other, "elsewhere")
+	if err := c.RevokeCertificate(context.Background(), foreign, 4); err != nil {
+		t.Fatalf("foreign certificate: %v", err)
+	}
+	der, err := c.GenerateCRL(context.Background(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crl, _ := x509.ParseRevocationList(der)
+	if len(crl.RevokedCertificateEntries) != 0 {
+		t.Fatalf("foreign certificate on this CA's CRL: %d entries", len(crl.RevokedCertificateEntries))
+	}
+	if index, _ := os.ReadFile(filepath.Join(filepath.Dir(c.configFile), "index.txt")); bytes.Contains(index, []byte("elsewhere")) {
+		t.Fatalf("foreign certificate in index.txt:\n%s", index)
+	}
+}
+
 func TestRevokeCertificate_Errors(t *testing.T) {
 	c := newTestCA(t)
 	cert := issueTestCert(t, c, "x")

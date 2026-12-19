@@ -8,7 +8,10 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +20,8 @@ import (
 
 	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/config"
+	"github.com/ffbarrie/est/internal/revocation"
+	"github.com/ffbarrie/est/internal/store"
 )
 
 // rolloverFixture writes a local-backend config whose CA is a real
@@ -89,12 +94,9 @@ func TestRollover_CreatesLoadableSet(t *testing.T) {
 	}
 	cas, err := newCASetup(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("newCASetup with the rollover: %v", err)
 	}
-	r, _, err := loadRollover(cfg, cas)
-	if err != nil {
-		t.Fatalf("loadRollover: %v", err)
-	}
+	r := cas.rollover.r
 	if r.NewWithNew.Subject.Organization[0] != "Casino" {
 		t.Errorf("new root lost the rest of the subject: %s", r.NewWithNew.Subject)
 	}
@@ -117,12 +119,8 @@ func TestLoadRollover_RefusesAnotherRootsSet(t *testing.T) {
 		NewWithOldCertFile: filepath.Join(otherDir, "r", "new-with-old.crt"),
 		OldWithNewCertFile: filepath.Join(otherDir, "r", "old-with-new.crt"),
 	}
-	cas, err := newCASetup(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := loadRollover(cfg, cas); err == nil || !strings.Contains(err.Error(), "NewWithOld") {
-		t.Fatalf("loadRollover with another root's set = %v", err)
+	if _, err := newCASetup(cfg); err == nil || !strings.Contains(err.Error(), "NewWithOld") {
+		t.Fatalf("newCASetup with another root's set = %v", err)
 	}
 	_ = dir
 }
@@ -171,6 +169,7 @@ func cutoverFixture(t *testing.T) (*config.Config, string, string) {
 	}
 	cfg.CACertFile, cfg.CAKeyFile = filepath.Join(out, "new-ca.crt"), filepath.Join(out, "new-ca.key")
 	cfg.ClientCAFiles = []string{filepath.Join(dir, "ca.crt"), filepath.Join(out, "new-ca.crt")}
+	cfg.CARollover.OldCACertFile = filepath.Join(dir, "ca.crt")
 	return cfg, out, dir
 }
 
@@ -181,9 +180,9 @@ func loadFor(t *testing.T, cfg *config.Config) (*ca.Rollover, ca.RolloverPhase, 
 	}
 	cas, err := newCASetup(cfg)
 	if err != nil {
-		t.Fatal(err)
+		return nil, 0, err
 	}
-	return loadRollover(cfg, cas)
+	return cas.rollover.r, cas.rollover.phase, nil
 }
 
 func TestLoadRollover_Cutover(t *testing.T) {
@@ -192,8 +191,8 @@ func TestLoadRollover_Cutover(t *testing.T) {
 	if err != nil || phase != ca.RolloverCutover {
 		t.Fatalf("phase %v, err %v", phase, err)
 	}
-	if got := r.Served(phase); len(got) != 2 {
-		t.Fatalf("cutover serves %d extra certificates, want the two links", len(got))
+	if got := r.Served(phase); len(got) != 3 || r.OldWithOld == nil || !got[0].Equal(r.OldWithOld) {
+		t.Fatalf("cutover serves %d extra certificates, want the old root and the two links", len(got))
 	}
 }
 
@@ -247,4 +246,81 @@ func TestLoadRollover_ServerCertFromNewRootNeedsNewWithOld(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadRollover_CutoverNeedsOldRoot(t *testing.T) {
+	cfg, _, _ := cutoverFixture(t)
+	cfg.CARollover.OldCACertFile = ""
+	if _, _, err := loadFor(t, cfg); err == nil || !strings.Contains(err.Error(), "old_ca_cert_file is required") {
+		t.Fatalf("cutover without old_ca_cert_file: %v", err)
+	}
+	// Another root with the old root's name is not the old root.
+	_, otherDir := rolloverFixture(t, "Casino Root CA")
+	cfg.CARollover.OldCACertFile = filepath.Join(otherDir, "ca.crt")
+	if _, _, err := loadFor(t, cfg); err == nil {
+		t.Fatal("cutover accepted an old_ca_cert_file the links don't describe")
+	}
+}
+
+// TestRevocation_Cutover: with the local backend and revocation, cutover
+// publishes for both roots. Certificates issued before the cutover point
+// at /crl, so that stays the old root's CRL, signed with the old key; the
+// new root's is at /crl/<id>, which the local CA now puts in what it
+// issues.
+func TestRevocation_Cutover(t *testing.T) {
+	cfg, out, dir := cutoverFixture(t)
+	cfg.Revocation = &config.RevocationConfig{ListenAddr: "127.0.0.1:0", BaseURL: "http://revocation.casino.test"}
+	if err := cfg.Validate(); err != nil { // as estd does before setting up the CA
+		t.Fatal(err)
+	}
+	if _, err := newCASetup(cfg); err == nil || !strings.Contains(err.Error(), "old_ca_key_file is required") {
+		t.Fatalf("revocation without old_ca_key_file: %v", err)
+	}
+	cfg.CARollover.OldCAKeyFile = filepath.Join(out, "new-ca.key") // wrong key
+	if _, err := newCASetup(cfg); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched old key: %v", err)
+	}
+	cfg.CARollover.OldCAKeyFile = filepath.Join(dir, "ca.key")
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cas, err := newCASetup(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := newRevocationService(cfg, cas, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCert, _ := readCertFile(filepath.Join(dir, "ca.crt"))
+	newCert := cas.caCert
+	wantCDP := "http://revocation.casino.test/crl/" + revocation.CAID(newCert)
+	if got := cas.local.CRLDistributionPoints; len(got) != 1 || got[0] != wantCDP {
+		t.Errorf("new certificates' CRL URL %v, want %s", got, wantCDP)
+	}
+
+	srv := httptest.NewServer(pub.Handler())
+	t.Cleanup(srv.Close)
+	crlFrom := func(path string, issuer *x509.Certificate) {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		der, _ := io.ReadAll(resp.Body)
+		crl, err := x509.ParseRevocationList(der)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if err := crl.CheckSignatureFrom(issuer); err != nil {
+			t.Fatalf("%s is not signed by %s: %v", path, issuer.Subject, err)
+		}
+	}
+	crlFrom("/crl", oldCert)
+	crlFrom("/crl/"+revocation.CAID(newCert), newCert)
 }
