@@ -93,6 +93,13 @@ func newVendorTestServer(t *testing.T, withRegistry bool) vendorFixture {
 // a FileStore (nil means a FileStore in f.storeDir).
 func newVendorTestServerWithStore(t *testing.T, withRegistry bool, st store.Store) vendorFixture {
 	t.Helper()
+	return newVendorTestServerFull(t, withRegistry, st, nil)
+}
+
+// newVendorTestServerFull also lets the test wrap the CA backend (nil:
+// the plain local CA).
+func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wrapCA func(ca.CABackend) ca.CABackend) vendorFixture {
+	t.Helper()
 	f := vendorFixture{op: newTestCA(t), acme: newTestCA(t), other: newTestCA(t), storeDir: t.TempDir()}
 
 	var err error
@@ -103,7 +110,11 @@ func newVendorTestServerWithStore(t *testing.T, withRegistry bool, st store.Stor
 		}
 		st = f.store
 	}
-	srv := NewServer(ca.NewLocalCA(f.op.cert, f.op.key, ca.RandomSerialSource{}, time.Hour), st, nil)
+	var backend ca.CABackend = ca.NewLocalCA(f.op.cert, f.op.key, ca.RandomSerialSource{}, time.Hour)
+	if wrapCA != nil {
+		backend = wrapCA(backend)
+	}
+	srv := NewServer(backend, st, nil)
 
 	srv.Vendors, err = NewVendorAnchors([]*x509.Certificate{f.op.cert}, map[string][]*x509.Certificate{
 		"acme":  {f.acme.cert},

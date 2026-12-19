@@ -90,7 +90,11 @@ func newFixture(t *testing.T) *fixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.svc = New(f.ca.cert, f.ca.key, f.st, Options{CRLValidity: 24 * time.Hour, OCSPValidity: time.Hour})
+	var svcErr error
+	f.svc, svcErr = New(f.ca.cert, f.st, Options{CASigner: f.ca.key, CRLValidity: 24 * time.Hour, OCSPValidity: time.Hour})
+	if svcErr != nil {
+		t.Fatal(svcErr)
+	}
 	return f
 }
 
@@ -166,7 +170,11 @@ func TestCRL(t *testing.T) {
 func TestCRL_Empty(t *testing.T) {
 	ca := newCA(t, "Operator CA")
 	st, _ := store.NewFileStore(t.TempDir())
-	der, _, err := New(ca.cert, ca.key, st, Options{}).CRL(context.Background())
+	svc, err := New(ca.cert, st, Options{CASigner: ca.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _, err := svc.CRL(context.Background())
 	if err != nil {
 		t.Fatalf("CRL: %v", err)
 	}
@@ -334,5 +342,142 @@ func TestCheckCA(t *testing.T) {
 	c, _ := x509.ParseCertificate(der)
 	if err := CheckCA(c); err == nil {
 		t.Error("CA without cRLSign: expected error")
+	}
+}
+
+// fakeGenerator stands in for the openssl backend: it signs CRLs with the
+// CA key that estd itself doesn't hold, numbering them itself.
+type fakeGenerator struct {
+	ca    testCA
+	st    store.Store
+	calls int
+}
+
+func (g *fakeGenerator) GenerateCRL(ctx context.Context, validity time.Duration) ([]byte, error) {
+	g.calls++
+	revoked, _ := g.st.ListRevocations(ctx)
+	var entries []x509.RevocationListEntry
+	for _, r := range revoked {
+		entries = append(entries, x509.RevocationListEntry{SerialNumber: r.Serial, RevocationTime: r.RevokedAt, ReasonCode: r.ReasonCode})
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	return x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number: big.NewInt(int64(1000 + g.calls)), ThisUpdate: now, NextUpdate: now.Add(validity),
+		RevokedCertificateEntries: entries,
+	}, g.ca.cert, g.ca.key)
+}
+
+func (ca testCA) responder(t *testing.T, eku []x509.ExtKeyUsage) (*x509.Certificate, crypto.Signer) {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(9999), Subject: pkix.Name{CommonName: "OCSP Responder"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: eku,
+	}, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := x509.ParseCertificate(der)
+	return c, key
+}
+
+// TestOpenSSLStyle: no CA key in estd; the CRL comes from the generator
+// and OCSP is signed by a delegated responder.
+func TestOpenSSLStyle(t *testing.T) {
+	f := newFixture(t)
+	gen := &fakeGenerator{ca: f.ca, st: f.st}
+	respCert, respKey := f.ca.responder(t, []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning})
+	svc, err := New(f.ca.cert, f.st, Options{CRLGenerator: gen, ResponderCert: respCert, ResponderSigner: respKey})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	der, next, err := svc.CRL(ctx)
+	if err != nil {
+		t.Fatalf("CRL: %v", err)
+	}
+	crl := parseCRL(t, der, f.ca.cert)
+	if crl.Number.Int64() != 1001 || !next.Equal(crl.NextUpdate) || len(crl.RevokedCertificateEntries) != 1 {
+		t.Errorf("CRL number %v next %v entries %d", crl.Number, next, len(crl.RevokedCertificateEntries))
+	}
+	if again, _, _ := svc.CRL(ctx); !bytes.Equal(again, der) || gen.calls != 1 {
+		t.Errorf("unchanged revocations: generator called %d times, want 1 (cached)", gen.calls)
+	}
+	if err := f.st.Revoke(ctx, f.good.SerialNumber, store.Revocation{RevokedAt: time.Now(), ReasonCode: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.CRL(ctx); err != nil || gen.calls != 2 {
+		t.Errorf("after a revocation: generator called %d times, want 2 (err %v)", gen.calls, err)
+	}
+
+	// OCSP signed by the delegated responder; x/crypto/ocsp verifies the
+	// responder was issued by the CA for OCSP signing.
+	req, _ := ocsp.CreateRequest(f.revoked, f.ca.cert, nil)
+	respDER, err := svc.OCSPResponse(ctx, req)
+	if err != nil {
+		t.Fatalf("OCSPResponse: %v", err)
+	}
+	resp, err := ocsp.ParseResponseForCert(respDER, f.revoked, f.ca.cert)
+	if err != nil {
+		t.Fatalf("parse OCSP response: %v", err)
+	}
+	if resp.Status != ocsp.Revoked || resp.Certificate == nil || !resp.Certificate.Equal(respCert) {
+		t.Errorf("status %d, responder %v", resp.Status, resp.Certificate)
+	}
+}
+
+func TestOCSPDisabled(t *testing.T) {
+	f := newFixture(t)
+	svc, err := New(f.ca.cert, f.st, Options{CRLGenerator: &fakeGenerator{ca: f.ca, st: f.st}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if svc.OCSPEnabled() {
+		t.Fatal("OCSP enabled without a signer")
+	}
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+	req, _ := ocsp.CreateRequest(f.good, f.ca.cert, nil)
+	resp, err := http.Post(ts.URL+"/ocsp", "application/ocsp-request", bytes.NewReader(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("POST /ocsp: %d, want 404", resp.StatusCode)
+	}
+	if crlResp, err := http.Get(ts.URL + "/crl"); err != nil || crlResp.StatusCode != 200 {
+		t.Errorf("GET /crl: %v %v", crlResp, err)
+	}
+	if _, err := svc.OCSPResponse(context.Background(), req); err == nil {
+		t.Error("OCSPResponse without a signer: expected error")
+	}
+}
+
+func TestNew_Errors(t *testing.T) {
+	f := newFixture(t)
+	other := newCA(t, "Other CA")
+	good, goodKey := f.ca.responder(t, []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning})
+	noEKU, noEKUKey := f.ca.responder(t, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	foreign, foreignKey := other.responder(t, []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning})
+	gen := &fakeGenerator{ca: f.ca, st: f.st}
+
+	for name, opts := range map[string]Options{
+		"no CRL source":      {},
+		"cert without key":   {CRLGenerator: gen, ResponderCert: good},
+		"key without cert":   {CRLGenerator: gen, ResponderSigner: goodKey},
+		"no OCSPSigning EKU": {CRLGenerator: gen, ResponderCert: noEKU, ResponderSigner: noEKUKey},
+		"issued by other CA": {CRLGenerator: gen, ResponderCert: foreign, ResponderSigner: foreignKey},
+		"key doesn't match":  {CRLGenerator: gen, ResponderCert: good, ResponderSigner: noEKUKey},
+	} {
+		if _, err := New(f.ca.cert, f.st, opts); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	// Local backend with a delegated responder too.
+	if svc, err := New(f.ca.cert, f.st, Options{CASigner: f.ca.key, ResponderCert: good, ResponderSigner: goodKey}); err != nil || !svc.OCSPEnabled() {
+		t.Errorf("local + delegated responder: %v", err)
 	}
 }

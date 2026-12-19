@@ -34,7 +34,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
 cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, enroll, reenroll, ram-clear, status) — not part of estd
-internal/ca/            CABackend interface + LocalCA (crypto/x509-based signer)
+internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
 internal/pkcs7/         degenerate PKCS#7 SignedData encode/decode (cryptobyte)
@@ -122,14 +122,20 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   backend and a `revocation` config, `internal/revocation` publishes these records as a
   CRL and OCSP responses (signed directly by the CA key) on a separate plain-HTTP
   listener, and the local CA puts CDP/AIA-OCSP URLs in every certificate; estd refuses to
-  start if the CA lacks `cRLSign`. The `openssl` and `ejbca` backends don't publish yet
-  (config validation rejects `revocation` for them) — don't describe them as publishing.
+  start if the CA lacks `cRLSign`. With the `openssl` backend, the CRL comes from
+  `openssl ca -gencrl` (`ca.CRLGenerator`), OCSP needs a delegated responder
+  (`ocsp_responder_*`, checked at startup; included in responses), and the CDP/AIA URLs live in
+  the operator's openssl.cnf. CA backends with their own revocation state implement the optional
+  `ca.Revoker` hook (openssl: `openssl ca -revoke`, under a cross-process flock shared with
+  issuance); estd calls it on re-bootstrap and from `estd revoke`, for *all* of a device's
+  earlier certificates each time (idempotent, so failures heal on retry). `ejbca` neither
+  publishes nor implements `ca.Revoker` yet (config validation rejects `revocation` for it).
   Operators revoke with `estd revoke` (`cmd/estd/revoke.go`, by `-serial` or
   `-device vendor/serial`), which writes the same store records — a running estd picks
   them up with no restart. Revocations are permanent (no `certificateHold`). Revoking
   a device doesn't stop a new bootstrap while it's in vendor metadata; decommissioning
-  also needs `vendorca unship` (the command warns). No `CABackend` revocation hook yet:
-  it comes with the openssl backend's revocation support (issue #5).
+  also needs `vendorca unship` (the command warns). For the local backend the CLI never
+  loads the CA key (the store is the local CA's revocation state).
 - **Enrollment identity check is intentionally simple** (`internal/estapi/identity.go`),
   and applies to operational clients on **both** `/simpleenroll` and `/simplereenroll`:
   exact CommonName match, exact subject serialNumber match (the device serial

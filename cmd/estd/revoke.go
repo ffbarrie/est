@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/config"
 	"github.com/ffbarrie/est/internal/devices"
 	"github.com/ffbarrie/est/internal/store"
@@ -123,6 +124,7 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// Show what will happen; skip what's already revoked.
 	var pending []*big.Int
+	reasons := map[string]int{} // serial hex -> RFC 5280 reason, for the CA backend
 	for _, serial := range targets {
 		desc := serial.Text(16)
 		if c, err := st.GetCertificate(ctx, serial); err == nil {
@@ -135,13 +137,20 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if rev != nil {
 			fmt.Fprintf(stdout, "  already revoked: %s (%s)\n", desc, rev.Reason)
+			reasons[serial.Text(16)] = rev.ReasonCode
 			continue
 		}
+		reasons[serial.Text(16)] = reasonCode
 		fmt.Fprintf(stdout, "  to revoke:       %s\n", desc)
 		pending = append(pending, serial)
 	}
 	if len(pending) == 0 {
 		fmt.Fprintln(stdout, "Nothing to revoke.")
+		// Still bring a CA that keeps its own revocation state up to date,
+		// in case an earlier attempt didn't reach it.
+		if code := revokeInBackend(ctx, cfg, st, targets, reasons, stdout, stderr); code != 0 {
+			return code
+		}
 		return 0
 	}
 
@@ -166,6 +175,9 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintf(stdout, "Revoked %d certificate(s).\n", len(pending))
+	if code := revokeInBackend(ctx, cfg, st, targets, reasons, stdout, stderr); code != 0 {
+		return code
+	}
 
 	// Revoking a machine's certificates doesn't stop it from bootstrapping
 	// again with its factory certificate while its vendor still lists it.
@@ -185,5 +197,40 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 	}
+	return 0
+}
+
+// revokeInBackend passes revocations to the configured CA backend when it
+// keeps its own revocation state (ca.Revoker, e.g. the openssl backend's
+// index.txt), so its CRL includes them. Every target is passed, including
+// ones already revoked in estd's store: the hook is idempotent, and this
+// repairs a CA an earlier attempt didn't reach.
+func revokeInBackend(ctx context.Context, cfg *config.Config, st store.Store, serials []*big.Int, reasons map[string]int, stdout, stderr io.Writer) int {
+	if cfg.CABackend == "local" {
+		// estd's store is the local CA's revocation state; nothing to tell,
+		// and no reason to load the CA private key here.
+		return 0
+	}
+	cas, err := newCASetup(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, "estd revoke: CA backend:", err)
+		return 1
+	}
+	revoker, ok := cas.backend.(ca.Revoker)
+	if !ok {
+		return 0
+	}
+	for _, serial := range serials {
+		cert, err := st.GetCertificate(ctx, serial)
+		if err != nil {
+			fmt.Fprintln(stderr, "estd revoke:", err)
+			return 1
+		}
+		if err := revoker.RevokeCertificate(ctx, cert, reasons[serial.Text(16)]); err != nil {
+			fmt.Fprintf(stderr, "estd revoke: recorded in estd, but the %s CA backend failed: %v\nRe-run the same command to retry.\n", cfg.CABackend, err)
+			return 1
+		}
+	}
+	fmt.Fprintf(stdout, "Passed to the %s CA backend (%d certificate(s)).\n", cfg.CABackend, len(serials))
 	return 0
 }

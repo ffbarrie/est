@@ -80,8 +80,8 @@ type Config struct {
 	Vendors []VendorConfig `json:"vendors,omitempty"`
 
 	// Revocation enables publishing revocations as a CRL and an OCSP
-	// responder on a separate plain-HTTP listener, and puts their URLs in
-	// every issued certificate. Optional; currently "local" backend only.
+	// responder on a separate plain-HTTP listener. Optional; "local" and
+	// "openssl" backends.
 	Revocation *RevocationConfig `json:"revocation,omitempty"`
 }
 
@@ -105,6 +105,15 @@ type RevocationConfig struct {
 	// OCSPValidity is the gap between an OCSP response's thisUpdate and
 	// nextUpdate. Default 1h.
 	OCSPValidity Duration `json:"ocsp_validity,omitempty"`
+
+	// OCSPResponderCertFile and OCSPResponderKeyFile configure a delegated
+	// OCSP responder: a certificate the CA issued with the OCSPSigning
+	// extended key usage, and its key (PEM). Both or neither. With the
+	// local backend they're optional (the CA key signs OCSP otherwise);
+	// with the openssl backend, where estd never holds the CA key, OCSP is
+	// off without them.
+	OCSPResponderCertFile string `json:"ocsp_responder_cert_file,omitempty"`
+	OCSPResponderKeyFile  string `json:"ocsp_responder_key_file,omitempty"`
 }
 
 // VendorConfig is one device manufacturer whose factory certificates may
@@ -334,8 +343,19 @@ func (c *Config) Validate() error {
 	}
 
 	if r := c.Revocation; r != nil {
-		if c.CABackend != "local" {
-			return fmt.Errorf("config: revocation publishing is currently supported only with ca_backend \"local\", not %q", c.CABackend)
+		if c.CABackend != "local" && c.CABackend != "openssl" {
+			return fmt.Errorf("config: revocation publishing is supported with ca_backend \"local\" and \"openssl\", not %q", c.CABackend)
+		}
+		if (r.OCSPResponderCertFile == "") != (r.OCSPResponderKeyFile == "") {
+			return errors.New("config: revocation.ocsp_responder_cert_file and ocsp_responder_key_file must be set together")
+		}
+		for _, f := range []string{r.OCSPResponderCertFile, r.OCSPResponderKeyFile} {
+			if f == "" {
+				continue
+			}
+			if _, err := os.Stat(f); err != nil {
+				return fmt.Errorf("config: %w", err)
+			}
 		}
 		if r.ListenAddr == "" {
 			return errors.New("config: revocation.listen_addr is required")

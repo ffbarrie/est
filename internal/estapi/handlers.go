@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -199,6 +200,7 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		return
 	}
 	var toRevoke []*big.Int
+	priorReason := make(map[string]int, len(prior)) // serial hex -> reason recorded (or to be recorded)
 	for _, serial := range prior {
 		rev, err := s.Store.Revocation(r.Context(), serial)
 		if err != nil {
@@ -208,6 +210,9 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		}
 		if rev == nil {
 			toRevoke = append(toRevoke, serial)
+			priorReason[serial.Text(16)] = store.ReasonSuperseded
+		} else {
+			priorReason[serial.Text(16)] = rev.ReasonCode
 		}
 	}
 
@@ -242,6 +247,16 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		}
 	}
 
+	// Tell a CA that keeps its own revocation state (ca.Revoker). Every
+	// earlier certificate is passed, not just the ones revoked now: the
+	// hook is idempotent, so one that failed on an earlier attempt is
+	// retried here and the CA catches up with the store.
+	if err := s.revokeInBackend(r, prior, priorReason); err != nil {
+		slog.Error("simpleenroll: CA backend revocation failed", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
 	if meta.Rebootstrap {
 		slog.Warn("re-bootstrap enrollment", "vendor", dev.Vendor, "device_serial", dev.SerialNumber,
 			"cert_serial", cert.SerialNumber.Text(16), "prior_certificates", len(prior), "revoked", len(toRevoke))
@@ -250,6 +265,25 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 			"cert_serial", cert.SerialNumber.Text(16), "subject", cert.Subject.String())
 	}
 	s.respondWithCert(w, cert)
+}
+
+// revokeInBackend passes revocations to the CA backend if it implements
+// ca.Revoker; reasons maps hex serial to RFC 5280 reason code.
+func (s *Server) revokeInBackend(r *http.Request, serials []*big.Int, reasons map[string]int) error {
+	revoker, ok := s.CA.(ca.Revoker)
+	if !ok {
+		return nil
+	}
+	for _, serial := range serials {
+		cert, err := s.Store.GetCertificate(r.Context(), serial)
+		if err != nil {
+			return fmt.Errorf("load certificate %s: %w", serial.Text(16), err)
+		}
+		if err := revoker.RevokeCertificate(r.Context(), cert, reasons[serial.Text(16)]); err != nil {
+			return fmt.Errorf("revoke %s: %w", serial.Text(16), err)
+		}
+	}
+	return nil
 }
 
 // lockDevice takes the per-device bootstrap lock and returns its release.

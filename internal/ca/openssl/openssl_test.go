@@ -57,6 +57,9 @@ func newTestCA(t *testing.T) *CA {
 	if err := os.WriteFile(filepath.Join(dir, "serial"), []byte("1000\n"), 0o640); err != nil {
 		t.Fatalf("create serial: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "crlnumber"), []byte("01\n"), 0o640); err != nil {
+		t.Fatalf("create crlnumber: %v", err)
+	}
 
 	caKeyPath := filepath.Join(dir, "ca.key")
 	caCertPath := filepath.Join(dir, "ca.crt")
@@ -72,6 +75,7 @@ default_ca = est_ca
 dir             = %[1]s
 database        = %[1]s/index.txt
 serial          = %[1]s/serial
+crlnumber       = %[1]s/crlnumber
 new_certs_dir   = %[1]s/newcerts
 certificate     = %[1]s/ca.crt
 private_key     = %[1]s/ca.key
