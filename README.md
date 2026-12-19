@@ -41,6 +41,22 @@ gofmt -l .   # should print nothing
 go vet ./...
 ```
 
+### Fuzzing
+
+Every parser that takes attacker-controlled bytes has a Go fuzz target: OCSP requests (POST body and GET
+path), the `/simpleenroll` CSR body, the slot machine's handling of `/cacerts` and enrollment responses,
+both PKCS#7 decoders, vendor device metadata, and the factory CA's CSR signing. Their seed inputs run
+as ordinary tests in `go test ./...`. To fuzz one (Go allows one target per run):
+
+```bash
+go test -run='^$' -fuzz='^FuzzOCSPResponse$' -fuzztime=60s ./internal/revocation
+```
+
+CI fuzzes each target for 20 seconds on every pull request. Beyond crashes, each target checks a
+property: for example, every OCSP answer is either a valid signed response or a malformed/unauthorized
+error, and the machine never accepts a certificate that isn't for its own key and serial. A failing
+input is saved under the package's `testdata/fuzz/`; committing it keeps it as a regression test.
+
 One external dependency (`golang.org/x/crypto`, for ASN.1 construction) — a narrow, deliberate exception to an
 otherwise stdlib-only codebase, not an oversight; see `AGENTS.md`.
 

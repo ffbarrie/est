@@ -25,7 +25,7 @@ type testCA struct {
 	key  crypto.Signer
 }
 
-func newCA(t *testing.T, parent *testCA) testCA {
+func newCA(t testing.TB, parent *testCA) testCA {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{

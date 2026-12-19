@@ -28,7 +28,7 @@ type testCA struct {
 	key  crypto.Signer
 }
 
-func newCA(t *testing.T, cn string) testCA {
+func newCA(t testing.TB, cn string) testCA {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
@@ -45,7 +45,7 @@ func newCA(t *testing.T, cn string) testCA {
 	return testCA{cert: c, key: key}
 }
 
-func (ca testCA) issue(t *testing.T, serial int64) *x509.Certificate {
+func (ca testCA) issue(t testing.TB, serial int64) *x509.Certificate {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
@@ -70,7 +70,7 @@ type fixture struct {
 
 // newFixture: three certificates from the CA — one stored and good, one
 // stored and revoked as superseded, one never stored (issued outside estd).
-func newFixture(t *testing.T) *fixture {
+func newFixture(t testing.TB) *fixture {
 	t.Helper()
 	f := &fixture{ca: newCA(t, "Operator CA")}
 	var err error

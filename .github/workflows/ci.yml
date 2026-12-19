@@ -38,6 +38,51 @@ jobs:
       - name: Test
         run: go test ./... -race
 
+  # A short fuzzing pass over the parsers that take attacker-controlled
+  # input (issue #6). The seed corpora already run as ordinary tests in
+  # build-and-test; this explores beyond them, 20 seconds per target. Go
+  # fuzzes one target per invocation, hence the matrix. A failing input is
+  # uploaded as an artifact: drop it into the package's testdata/fuzz/ and
+  # it becomes a permanent regression test.
+  fuzz:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./internal/revocation, name: FuzzOCSPResponse }
+          - { pkg: ./internal/revocation, name: FuzzOCSPGet }
+          - { pkg: ./internal/estapi, name: FuzzDecodeCSRBytes }
+          - { pkg: ./internal/egm, name: FuzzParseCACertsBody }
+          - { pkg: ./internal/egm, name: FuzzAcceptEnrollResponse }
+          - { pkg: ./internal/egm, name: FuzzDecodeCertsOnly }
+          - { pkg: ./internal/pkcs7, name: FuzzDecodeCertsOnly }
+          - { pkg: ./internal/devices, name: FuzzParseMetadata }
+          - { pkg: ./internal/vendorpki, name: FuzzSign }
+    name: fuzz (${{ matrix.target.name }} ${{ matrix.target.pkg }})
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz
+        run: go test -run='^$' -fuzz='^${{ matrix.target.name }}$' -fuzztime=20s ${{ matrix.target.pkg }}
+
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure-${{ matrix.target.name }}-${{ strategy.job-index }}
+          path: ${{ matrix.target.pkg }}/testdata/fuzz/
+          if-no-files-found: ignore
+
   docker-build:
     needs: build-and-test
     runs-on: ubuntu-latest

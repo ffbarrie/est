@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func genCert(t *testing.T, cn string, serial int64) *x509.Certificate {
+func genCert(t testing.TB, cn string, serial int64) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

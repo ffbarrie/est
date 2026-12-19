@@ -36,6 +36,13 @@ func decodeCSRBody(r *http.Request) (*x509.CertificateRequest, error) {
 		return nil, fmt.Errorf("request body exceeds %d bytes", maxCSRBodyBytes)
 	}
 
+	return decodeCSRBytes(body)
+}
+
+// decodeCSRBytes decodes a size-checked request body: base64 (whitespace
+// allowed, RFC 8951) wrapping a DER PKCS#10 CSR. The bytes come straight
+// from a client; FuzzDecodeCSRBytes exercises this path.
+func decodeCSRBytes(body []byte) (*x509.CertificateRequest, error) {
 	der, err := base64.StdEncoding.DecodeString(stripWhitespace(string(body)))
 	if err != nil {
 		return nil, fmt.Errorf("base64-decode request body: %w", err)
