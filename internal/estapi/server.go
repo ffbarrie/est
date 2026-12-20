@@ -53,6 +53,11 @@ type Server struct {
 	// root and the two link certificates. Nil outside a rollover.
 	RolloverCerts []*x509.Certificate
 
+	// OnRevoke, if set, is called after a request has recorded
+	// revocations (a device re-bootstrapped), e.g. so a cached CRL is
+	// rebuilt at once instead of at its next scheduled look at the store.
+	OnRevoke func()
+
 	// CATimeout bounds each call to the CA backend (issuing, revoking);
 	// zero means DefaultCATimeout. A backend that doesn't answer in time
 	// gets the client a 503 with Retry-After instead of a hung request.

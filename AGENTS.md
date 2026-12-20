@@ -132,7 +132,16 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   start if the CA lacks `cRLSign`. With the `openssl` backend, the CRL comes from
   `openssl ca -gencrl` (`ca.CRLGenerator`), OCSP needs a delegated responder
   (`ocsp_responder_*`, checked at startup; included in responses), and the CDP/AIA URLs live in
-  the operator's openssl.cnf. CA backends with their own revocation state implement the optional
+  the operator's openssl.cnf. The CRL is cached: the store is scanned at most once per
+  `Options.CRLRecheck` (`DefaultCRLRecheck`, 10 s), one scan at a time (`Service.build`), and
+  estapi calls `Server.OnRevoke` (wired to `Publisher.Invalidate`) after a re-bootstrap so
+  estd's own revocations show at once; OCSP always reads the store. OCSP responses echo a
+  request nonce in `responseExtensions` (`internal/revocation/nonce.go`: x/crypto/ocsp neither
+  reads request extensions nor writes response extensions, so the nonce is parsed with
+  cryptobyte and the response re-signed with the same key and algorithm; RFC 8954 limits,
+  fuzzed as `FuzzRequestNonce`). `revocation.ocsp_signature_algorithm` (`Options.OCSPHash`)
+  is SHA-256 or SHA-1 (RSA only); with a gsa-g2s vendor estd refuses a non-RSA OCSP key and
+  warns unless SHA-1 (`checkGSAOCSP`, GSA §2.6.1.10). CA backends with their own revocation state implement the optional
   `ca.Revoker` hook (openssl: `openssl ca -revoke`, under a cross-process flock shared with
   issuance); estd calls it on re-bootstrap and from `estd revoke`, for *all* of a device's
   earlier certificates each time (idempotent, so failures heal on retry). `ejbca` neither

@@ -279,6 +279,9 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 	// Revoke only after the replacement is safely stored and indexed: if
 	// a revocation fails, the device's retry finds the new certificate in
 	// the index too and revokes it along with the stragglers.
+	if len(prior) > 0 && s.OnRevoke != nil {
+		defer s.OnRevoke() // after the store and the CA backend, whatever happens
+	}
 	for _, serial := range toRevoke {
 		rev := store.Revocation{RevokedAt: time.Now(), Reason: "superseded: device re-bootstrapped",
 			ReasonCode: store.ReasonSuperseded, SupersededBy: cert.SerialNumber.Text(16)}

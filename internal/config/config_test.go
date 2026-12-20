@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -554,6 +555,19 @@ func TestValidate_Vendors_Errors(t *testing.T) {
 	}
 }
 
+func TestRevocationConfig_OCSPHash(t *testing.T) {
+	for v, want := range map[string]crypto.Hash{"": crypto.SHA256, "sha256": crypto.SHA256, "sha1": crypto.SHA1} {
+		c, _ := validLocalConfig(t)
+		c.Revocation = &RevocationConfig{ListenAddr: ":8080", BaseURL: "http://est.casino.test:8080", OCSPSignatureAlgorithm: v}
+		if err := c.Validate(); err != nil {
+			t.Errorf("%q: %v", v, err)
+		}
+		if got := c.Revocation.OCSPHash(); got != want {
+			t.Errorf("%q: OCSPHash %v, want %v", v, got, want)
+		}
+	}
+}
+
 func TestValidate_Revocation(t *testing.T) {
 	ok := func() *RevocationConfig {
 		return &RevocationConfig{ListenAddr: ":8080", BaseURL: "http://est.casino.test:8080"}
@@ -576,6 +590,8 @@ func TestValidate_Revocation(t *testing.T) {
 			c.Revocation.OCSPResponderCertFile, c.Revocation.OCSPResponderKeyFile = "/nope", "/nope"
 		},
 		"no listen addr":      func(c *Config) { c.Revocation.ListenAddr = "" },
+		"bad OCSP sigalg":     func(c *Config) { c.Revocation.OCSPSignatureAlgorithm = "md5" },
+		"OCSP sigalg case":    func(c *Config) { c.Revocation.OCSPSignatureAlgorithm = "SHA1" },
 		"same listen addr":    func(c *Config) { c.Revocation.ListenAddr = c.ListenAddr },
 		"no base url":         func(c *Config) { c.Revocation.BaseURL = "" },
 		"ftp base url":        func(c *Config) { c.Revocation.BaseURL = "ftp://x" },

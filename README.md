@@ -59,8 +59,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   confirmation), bootstrap with its factory certificate, renewal with a new key each time, RAM clear, and root
   rollover — and `vendorca` the manufacturer's factory CA. See
   [Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm).
-- **Robustness:** listener timeouts, a 30-second bound on every CA call (`503` + `Retry-After` when exceeded), fuzz
-  targets for every parser of untrusted input, run in CI on every pull request.
+- **Robustness:** listener timeouts, a 30-second bound on every CA call (`503` + `Retry-After` when exceeded), a cached
+  CRL (at most one revocation scan per 10 seconds), fuzz targets for every parser of untrusted input, run in CI on
+  every pull request.
 - **CA backend:** pluggable via `ca_backend` in config — `"local"` (`crypto/x509`-based, default), `"openssl"`
   (shells out to `openssl ca`), or `"ejbca"` (EJBCA's REST API; not verified against a live instance). See
   [CA backends](#ca-backends); a fourth implementation would be just as easy to add behind the same `ca.CABackend`
@@ -129,7 +130,7 @@ field reference below.
 | `store_dir` | yes | Directory where issued certificates and CSRs are persisted |
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
-| `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
+| `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?, ocsp_signature_algorithm?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
 | `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) and [Identity profiles](#identity-profiles-generic-and-gsa-g2s) |
 
@@ -531,7 +532,8 @@ section). With the `ejbca` backend they are still known only to estd.
   "crl_validity": "24h",
   "ocsp_validity": "1h",
   "ocsp_responder_cert_file": "/etc/estd/ocsp-responder.crt",
-  "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key"
+  "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key",
+  "ocsp_signature_algorithm": "sha256"
 }
 ```
 
@@ -548,8 +550,11 @@ Supported with the `local` and `openssl` backends; how the CRL and OCSP response
   builds the certificates, so add them to the `[est_extensions]` section of your `openssl.cnf` (see
   [openssl-ca.example.cnf](openssl-ca.example.cnf); `scripts/gen-dev-certs.sh` does this).
 - The **CRL** lists every revoked certificate, with the revocation time and RFC 5280 reason (`superseded` for a
-  re-bootstrap). It's rebuilt only when the revocation set changes or half of `crl_validity` (default 24h) has passed,
-  and each rebuild gets a strictly larger CRL number, also across restarts.
+  re-bootstrap). It's cached: estd looks at its revocation records at most once every 10 seconds, however many
+  requests arrive (the CRL is public, so this bounds the work anyone can cause), and rebuilds the CRL only when the
+  revocation set changed or half of `crl_validity` (default 24h) has passed. Revocations estd records itself (a
+  re-bootstrap) reach the CRL at once; those from `estd revoke`, a separate process, within those 10 seconds. OCSP
+  always reads the current records. Each rebuild gets a strictly larger CRL number, also across restarts.
   - `local`: estd signs it with the CA key.
   - `openssl`: estd never holds the CA key, so the CRL is made by `openssl ca -gencrl` (the openssl.cnf needs a
     `crlnumber` file) and estd serves it. Every revocation is first passed to openssl with `openssl ca -revoke` and
@@ -565,7 +570,15 @@ Supported with the `local` and `openssl` backends; how the CRL and OCSP response
   - `unknown`, for a serial estd has no record of (e.g. a certificate the operator CA issued outside estd);
   - `unauthorized`, for another CA's certificates; `malformedRequest`, for a request it can't parse.
 
-  Nonces aren't supported; responses are fresh per request anyway.
+  Every response is signed fresh. A **nonce** in the request (RFC 6960 §4.4.1) comes back in the signed response, so
+  the client knows the answer isn't a replay; a nonce that's empty or longer than 32 octets makes the request
+  `malformedRequest` (RFC 8954).
+
+  **Signature algorithm:** `ocsp_signature_algorithm` is `"sha256"` (default) or `"sha1"` (RSA keys only). GSA EGMs
+  are only *required* to verify RSA/SHA-1 OCSP responses (RSA/SHA-256 is recommended, anything else optional; GSA
+  Network & Security Specification v2.1 §2.6.1.10). So when any vendor uses the `gsa-g2s` profile, estd refuses to
+  start unless OCSP is signed with an RSA key, and logs a warning at startup unless `"sha1"` is set — keep SHA-256
+  only if every EGM on the floor verifies it.
 - **The CA certificate must allow CRL signing** (`keyUsage` with `cRLSign`): estd refuses to start otherwise, rather
   than issue certificates pointing at a CRL it could never produce. `scripts/gen-dev-certs.sh` creates its dev CA
   with `keyCertSign,cRLSign`, a delegated OCSP responder (`ocsp-responder.{crt,key}`), and enables `revocation` in
@@ -774,10 +787,6 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
   an operator approves it.
 - **Signed vendor metadata** and **revocation checking of factory certificates** (see
   [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
-- **Serving a cached CRL.** Each `GET /crl` currently builds its answer from every revocation record; at casino scale
-  that's fine, but it's work an unauthenticated client can trigger at will.
-- **OCSP signature algorithm for GSA.** GSA EGMs must be able to process RSA/SHA-1 OCSP responses; check what estd's
-  responder signs with against the GSA Network & Security Specification §2.6.1.10.
 - **An HA store and a tamper-evident audit log** in place of the file store, for production use.
 
 ## Architecture

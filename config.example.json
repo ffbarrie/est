@@ -16,7 +16,8 @@
     "listen_addr": ":8080",
     "base_url": "http://est.casino.example:8080",
     "crl_validity": "24h",
-    "ocsp_validity": "1h"
+    "ocsp_validity": "1h",
+    "ocsp_signature_algorithm": "sha1"
   },
 
   "vendors": [

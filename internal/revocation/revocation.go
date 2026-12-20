@@ -37,7 +37,9 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -50,6 +52,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,14 +70,20 @@ type Service struct {
 	crlGenerator CRLGenerator  // nil: sign the CRL with caSigner
 	ocspCert     *x509.Certificate
 	ocspSigner   crypto.Signer // nil: OCSP disabled
+	ocspSigAlg   x509.SignatureAlgorithm
 	store        store.Store
 
 	crlValidity  time.Duration
 	ocspValidity time.Duration
 	now          func() time.Time
 
+	crlRecheck time.Duration
+
+	build      sync.Mutex // one CRL rebuild (store scan) at a time
 	mu         sync.Mutex
 	issued     map[string]bool // hex serial -> issued by this CA (it never changes)
+	crlChecked time.Time       // when the store was last scanned for the CRL
+	crlStale   bool            // Invalidate was called since
 	crl        []byte
 	crlNumber  *big.Int
 	crlThis    time.Time
@@ -112,6 +121,20 @@ type Options struct {
 	// OCSPValidity is the gap between an OCSP response's thisUpdate and
 	// nextUpdate. Defaults to 1h.
 	OCSPValidity time.Duration
+
+	// CRLRecheck is how long a CRL is served without looking at the store
+	// again: revocations recorded by another process (estd revoke) reach
+	// the CRL within this time; those of this one, which calls
+	// Invalidate, at once. It bounds the store scans unauthenticated CRL
+	// requests can cause to one per CRLRecheck. Defaults to 10s.
+	CRLRecheck time.Duration
+
+	// OCSPHash is the hash OCSP responses are signed with: crypto.SHA256
+	// (the default, also for 0) or crypto.SHA1, which needs an RSA OCSP
+	// key. SHA-1 is for relying parties that require it, such as GSA
+	// EGMs (GSA Network & Security Specification v2.1 §2.6.1.10: clients
+	// MUST process RSA/SHA-1 responses, SHOULD process RSA/SHA-256).
+	OCSPHash crypto.Hash
 }
 
 // ErrCANotCRLSigner: the CA certificate doesn't allow CRL signing.
@@ -139,12 +162,15 @@ func New(caCert *x509.Certificate, st store.Store, opts Options) (*Service, erro
 	if opts.OCSPValidity <= 0 {
 		opts.OCSPValidity = time.Hour
 	}
+	if opts.CRLRecheck <= 0 {
+		opts.CRLRecheck = DefaultCRLRecheck
+	}
 	if opts.CRLGenerator == nil && opts.CASigner == nil {
 		return nil, errors.New("revocation: need the CA key or a CRL generator to publish a CRL")
 	}
 	s := &Service{
 		caCert: caCert, caSigner: opts.CASigner, crlGenerator: opts.CRLGenerator, store: st,
-		crlValidity: opts.CRLValidity, ocspValidity: opts.OCSPValidity,
+		crlValidity: opts.CRLValidity, ocspValidity: opts.OCSPValidity, crlRecheck: opts.CRLRecheck,
 		now: time.Now,
 	}
 	switch {
@@ -158,8 +184,57 @@ func New(caCert *x509.Certificate, st store.Store, opts Options) (*Service, erro
 	case opts.CASigner != nil:
 		s.ocspCert, s.ocspSigner = caCert, opts.CASigner
 	}
+	alg, err := ocspSignatureAlgorithm(s.ocspSigner, opts.OCSPHash)
+	if err != nil {
+		return nil, err
+	}
+	s.ocspSigAlg = alg
 	return s, nil
 }
+
+// ocspSignatureAlgorithm picks the signature algorithm for OCSP responses
+// from the signer's key type and the requested hash.
+func ocspSignatureAlgorithm(signer crypto.Signer, h crypto.Hash) (x509.SignatureAlgorithm, error) {
+	if h == 0 {
+		h = crypto.SHA256
+	}
+	if h != crypto.SHA256 && h != crypto.SHA1 {
+		return 0, fmt.Errorf("revocation: OCSP signature hash %v is not supported (SHA-256 or SHA-1)", h)
+	}
+	if signer == nil {
+		return 0, nil // OCSP off
+	}
+	switch signer.Public().(type) {
+	case *rsa.PublicKey:
+		if h == crypto.SHA1 {
+			return x509.SHA1WithRSA, nil
+		}
+		return x509.SHA256WithRSA, nil
+	case *ecdsa.PublicKey:
+		if h == crypto.SHA1 {
+			return 0, errors.New("revocation: SHA-1 OCSP signatures need an RSA OCSP key (RSA/SHA-1 is what relying parties requiring SHA-1, such as GSA EGMs, can verify)")
+		}
+		return x509.ECDSAWithSHA256, nil
+	default:
+		if h == crypto.SHA1 {
+			return 0, fmt.Errorf("revocation: SHA-1 OCSP signatures need an RSA OCSP key, not %T", signer.Public())
+		}
+		return 0, nil // the key type's own algorithm (Ed25519)
+	}
+}
+
+// OCSPSigner returns the public key OCSP responses are signed with, or nil
+// if OCSP is off.
+func (s *Service) OCSPSigner() crypto.PublicKey {
+	if s.ocspSigner == nil {
+		return nil
+	}
+	return s.ocspSigner.Public()
+}
+
+// OCSPSignatureAlgorithm is what OCSP responses are signed with (0 with
+// OCSP off, or the key type's only algorithm).
+func (s *Service) OCSPSignatureAlgorithm() x509.SignatureAlgorithm { return s.ocspSigAlg }
 
 // CheckResponder verifies a delegated OCSP responder (RFC 6960 §4.2.2.2):
 // issued by the CA, with the id-kp-OCSPSigning extended key usage, and
@@ -187,13 +262,53 @@ func CheckResponder(caCert, responder *x509.Certificate, signer crypto.Signer) e
 // OCSPEnabled reports whether the service can sign OCSP responses.
 func (s *Service) OCSPEnabled() bool { return s.ocspSigner != nil }
 
+// DefaultCRLRecheck is how long a CRL is served before the store is looked
+// at again (see Options.CRLRecheck).
+const DefaultCRLRecheck = 10 * time.Second
+
+// Invalidate makes the next CRL request look at the store again, for a
+// revocation this process just recorded.
+func (s *Service) Invalidate() {
+	s.mu.Lock()
+	s.crlStale = true
+	s.mu.Unlock()
+}
+
+// cachedCRL returns the cached CRL if it may be served without a store
+// scan: built, not invalidated, scanned less than crlRecheck ago, and less
+// than half its validity old.
+func (s *Service) cachedCRL(now time.Time) ([]byte, time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.crl != nil && !s.crlStale && now.Before(s.crlChecked.Add(s.crlRecheck)) && now.Before(s.crlThis.Add(s.crlValidity/2)) {
+		return s.crl, s.crlNext, true
+	}
+	return nil, time.Time{}, false
+}
+
 // CRL returns the current DER-encoded CRL and its nextUpdate.
 //
-// The CRL is cached and rebuilt only when the revocation set changes or
-// half its validity has passed. Each rebuild gets a strictly larger CRL
-// number (RFC 5280 §5.2.3): the current Unix time, or the previous number
-// plus one if that is larger, so numbers keep increasing across restarts.
+// The CRL is cached. The store is scanned at most once per crlRecheck (or
+// after Invalidate), one scan at a time however many requests arrive, and
+// the CRL rebuilt only when the revocation set changed or half its
+// validity has passed. Each rebuild gets a strictly larger CRL number (RFC
+// 5280 §5.2.3): the current Unix time, or the previous number plus one if
+// that is larger, so numbers keep increasing across restarts.
 func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
+	if der, next, ok := s.cachedCRL(s.now()); ok {
+		return der, next, nil
+	}
+	s.build.Lock()
+	defer s.build.Unlock()
+	// Another request may have refreshed it while this one waited.
+	if der, next, ok := s.cachedCRL(s.now()); ok {
+		return der, next, nil
+	}
+	s.mu.Lock()
+	s.crlStale = false // revocations recorded from here on invalidate again
+	s.mu.Unlock()
+	scanned := s.now()
+
 	all, err := s.store.ListRevocations(ctx)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("revocation: list revocations: %w", err)
@@ -214,6 +329,7 @@ func (s *Service) CRL(ctx context.Context) ([]byte, time.Time, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.crlChecked = scanned
 	now := s.now()
 	if s.crl != nil && content == s.crlContent && now.Before(s.crlThis.Add(s.crlValidity/2)) {
 		return s.crl, s.crlNext, nil
@@ -322,8 +438,16 @@ func digestRevocations(revoked []store.RevokedCertificate) [32]byte {
 //   - good, for a certificate estd issued and has not revoked;
 //   - unknown, for a serial estd has no record of (e.g. a certificate the
 //     operator CA issued outside estd).
+//
+// A nonce in the request is echoed in the signed response (RFC 6960
+// §4.4.1); a malformed one, or one longer than 32 octets, makes the request
+// malformed (RFC 8954 §2.1).
 func (s *Service) OCSPResponse(ctx context.Context, reqDER []byte) ([]byte, error) {
 	req, err := ocsp.ParseRequest(reqDER)
+	if err != nil {
+		return ocsp.MalformedRequestErrorResponse, nil
+	}
+	nonce, err := requestNonce(reqDER)
 	if err != nil {
 		return ocsp.MalformedRequestErrorResponse, nil
 	}
@@ -378,9 +502,15 @@ func (s *Service) OCSPResponse(ctx context.Context, reqDER []byte) ([]byte, erro
 		// CA for OCSP signing, then verify the signature with it.
 		tmpl.Certificate = s.ocspCert
 	}
+	tmpl.SignatureAlgorithm = s.ocspSigAlg
 	der, err := ocsp.CreateResponse(s.caCert, s.ocspCert, tmpl, s.ocspSigner)
 	if err != nil {
 		return nil, fmt.Errorf("revocation: create OCSP response: %w", err)
+	}
+	if nonce != nil {
+		if der, err = addResponseNonce(der, nonce, s.ocspSigner, s.ocspSigAlg); err != nil {
+			return nil, fmt.Errorf("revocation: OCSP nonce: %w", err)
+		}
 	}
 	return der, nil
 }
@@ -417,6 +547,17 @@ type Publisher struct {
 	crlDefault *Service
 	services   []*Service
 }
+
+// Invalidate makes every service look at the store on its next CRL
+// request (see Service.Invalidate).
+func (p *Publisher) Invalidate() {
+	for _, s := range p.services {
+		s.Invalidate()
+	}
+}
+
+// Services returns every CA's service, the /crl default first.
+func (p *Publisher) Services() []*Service { return slices.Clone(p.services) }
 
 // NewPublisher serves crlDefault's CRL at /crl and every service's CRL at
 // /crl/<id>; OCSP requests go to the service their CertID names.

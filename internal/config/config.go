@@ -3,6 +3,7 @@
 package config
 
 import (
+	"crypto"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,6 +167,20 @@ type RevocationConfig struct {
 	// off without them.
 	OCSPResponderCertFile string `json:"ocsp_responder_cert_file,omitempty"`
 	OCSPResponderKeyFile  string `json:"ocsp_responder_key_file,omitempty"`
+
+	// OCSPSignatureAlgorithm is the hash OCSP responses are signed with:
+	// "sha256" (default) or "sha1", which needs an RSA OCSP key. GSA EGMs
+	// are only required to verify RSA/SHA-1 responses (GSA Network &
+	// Security Specification v2.1 §2.6.1.10).
+	OCSPSignatureAlgorithm string `json:"ocsp_signature_algorithm,omitempty"`
+}
+
+// OCSPHash is the configured OCSP signature hash (SHA-256 by default).
+func (r *RevocationConfig) OCSPHash() crypto.Hash {
+	if r.OCSPSignatureAlgorithm == "sha1" {
+		return crypto.SHA1
+	}
+	return crypto.SHA256
 }
 
 // VendorConfig is one device manufacturer whose factory certificates may
@@ -458,6 +473,11 @@ func (c *Config) Validate() error {
 		}
 		if time.Duration(r.CRLValidity) < 0 || time.Duration(r.OCSPValidity) < 0 {
 			return errors.New("config: revocation validities must not be negative")
+		}
+		switch r.OCSPSignatureAlgorithm {
+		case "", "sha256", "sha1":
+		default:
+			return fmt.Errorf("config: revocation.ocsp_signature_algorithm %q must be \"sha256\" or \"sha1\"", r.OCSPSignatureAlgorithm)
 		}
 	}
 
