@@ -21,6 +21,8 @@ func FuzzParseMetadata(f *testing.F) {
 	f.Add([]byte(`{`))
 
 	f.Add([]byte(`{"devices": [{"serial_number": "K-1", "common_name": "kiosk"}]}`))
+	// A trailing space is valid in an EGM ID (GSA: [ -~] after the '_').
+	f.Add([]byte(`{"devices": [{"serial_number": "0", "egm_id": "ACM_0 "}]}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, profile := range []string{ProfileGeneric, ProfileGSAG2S} {
@@ -40,8 +42,14 @@ func FuzzParseMetadata(f *testing.F) {
 					t.Fatalf("record %q claims vendor %q, profile %q", serial, d.Vendor, d.Profile)
 				}
 				cn, ous := d.Identity()
-				if len(serial) > MaxNameLength || len(cn) > MaxNameLength || checkName("cn", cn) != nil {
-					t.Fatalf("record %q accepted with serial %q, CN %q", serial, serial, cn)
+				if checkName("serial", serial) != nil {
+					t.Fatalf("record %q accepted with an invalid serial", serial)
+				}
+				// Generic CNs follow the name rules; EGM IDs follow GSA's
+				// t_uniqueIdentifier32 instead, which allows spaces anywhere
+				// after the '_' (checked below).
+				if profile == ProfileGeneric && checkName("cn", cn) != nil {
+					t.Fatalf("record %q accepted with CN %q", serial, cn)
 				}
 				if prev, dup := folded[FoldName(cn)]; dup {
 					t.Fatalf("records %q and %q would share CN %q", prev, serial, cn)
