@@ -49,7 +49,7 @@ internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
-internal/revocation/    CRL + OCSP responder over plain HTTP (local backend), from store revocations
+internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
 internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage, EST client side
