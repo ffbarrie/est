@@ -48,12 +48,38 @@ func CheckEGMID(id, manufacturerID string) error {
 	return nil
 }
 
-// FoldEGMID is the form under which two EGM IDs count as the same for
-// uniqueness: case-folded, with leading and trailing spaces removed and
-// runs of spaces collapsed. G2S compares IDs exactly, but X.509 name
-// matching (RFC 5280 §7.1, RFC 4518) ignores case and insignificant spaces
-// in a CN, so IDs differing only that way could be confused by a TLS
-// library. estd refuses them rather than risk it.
-func FoldEGMID(id string) string {
-	return strings.ToLower(strings.Join(strings.Fields(id), " "))
+// FoldName is the form under which two CNs (EGM IDs, common_names,
+// serials used as CN) count as the same for uniqueness: case-folded, with
+// leading and trailing spaces removed and runs of spaces collapsed. G2S
+// compares EGM IDs exactly, but X.509 name matching (RFC 5280 §7.1, RFC
+// 4518) ignores case and insignificant spaces, so names differing only
+// that way could be confused by a TLS library. estd refuses them rather
+// than risk it.
+func FoldName(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+}
+
+// MaxNameLength is the upper bound RFC 5280 (Appendix A.1) sets on a CN
+// (ub-common-name) and a subject serialNumber (ub-serial-number).
+const MaxNameLength = 64
+
+// checkName: a value estd puts in a certificate subject (a common_name, or
+// a serial number, which is the subject serialNumber and may be the CN):
+// 1 to MaxNameLength printable ASCII characters (space to '~'), without
+// leading or trailing spaces. Vendor metadata is only semi-trusted; this
+// keeps control characters, look-alike Unicode and oversized names out of
+// operator certificates.
+func checkName(field, v string) error {
+	if v == "" || len(v) > MaxNameLength {
+		return fmt.Errorf("%s %q: must be 1 to %d characters", field, v, MaxNameLength)
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < ' ' || v[i] > '~' {
+			return fmt.Errorf("%s %q: only printable ASCII characters (space to '~') are allowed", field, v)
+		}
+	}
+	if v[0] == ' ' || v[len(v)-1] == ' ' {
+		return fmt.Errorf("%s %q: no leading or trailing spaces", field, v)
+	}
+	return nil
 }

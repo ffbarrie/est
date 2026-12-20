@@ -2,11 +2,13 @@ package estapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -314,12 +316,14 @@ func (s *Server) revokeInBackend(r *http.Request, serials []*big.Int, reasons ma
 	if !ok {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.caTimeout())
+	defer cancel()
 	for _, serial := range serials {
-		cert, err := s.Store.GetCertificate(r.Context(), serial)
+		cert, err := s.Store.GetCertificate(ctx, serial)
 		if err != nil {
 			return fmt.Errorf("load certificate %s: %w", serial.Text(16), err)
 		}
-		if err := revoker.RevokeCertificate(r.Context(), cert, reasons[serial.Text(16)]); err != nil {
+		if err := revoker.RevokeCertificate(ctx, cert, reasons[serial.Text(16)]); err != nil {
 			return fmt.Errorf("revoke %s: %w", serial.Text(16), err)
 		}
 	}
@@ -392,10 +396,20 @@ func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509
 		http.Error(w, "CSR key: "+err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
-	cert, err := s.CA.IssueCertificate(r.Context(), csr)
+	ctx, cancel := context.WithTimeout(r.Context(), s.caTimeout())
+	defer cancel()
+	cert, err := s.CA.IssueCertificate(ctx, csr)
 	if err != nil {
 		if errors.Is(err, ca.ErrInvalidCSRSignature) {
 			http.Error(w, "CSR signature does not verify", http.StatusBadRequest)
+			return nil, false
+		}
+		if isTimeout(err) && r.Context().Err() == nil {
+			// RFC 7030 §4.2.3: 503 with Retry-After for a server that
+			// can't answer now; nothing was stored, so a retry is safe.
+			slog.Error("issue certificate: CA backend timed out", "timeout", s.caTimeout())
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "certificate authority unavailable, retry later", http.StatusServiceUnavailable)
 			return nil, false
 		}
 		slog.Error("issue certificate: backend error", "err", err)
@@ -414,6 +428,13 @@ func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509
 		return nil, false
 	}
 	return cert, true
+}
+
+// isTimeout: the CA backend didn't answer in time — our deadline, or a
+// backend's own client timeout (EJBCA's HTTP client).
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
 }
 
 // respondWithCert writes cert as the certs-only PKCS#7 response.
