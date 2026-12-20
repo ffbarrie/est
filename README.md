@@ -1,10 +1,30 @@
 # est
 
-An [EST](https://www.rfc-editor.org/rfc/rfc7030) (Enrollment over Secure Transport) server, written in Go. It issues
-and renews X.509 certificates over mutual TLS. The CA backend is pluggable behind a small interface, selected at
-runtime by one config field (`ca_backend`) — no rebuild required to switch. Three implementations exist today: a
-local, in-process CA built on `crypto/x509`; one that shells out to a real `openssl ca`; and one that calls EJBCA's
-REST API. See [CA backends](#ca-backends) below.
+An [EST](https://www.rfc-editor.org/rfc/rfc7030) (Enrollment over Secure Transport) server, written in Go, plus
+simulators for the other two parties in a device's life, built to learn EST end to end and to show how it could
+replace SCEP for networked devices such as casino slot machines:
+
+| Program | Plays | Does |
+|---|---|---|
+| `estd` | the operator (e.g. a casino) | issues and renews certificates over mutual TLS, bootstraps devices from their factory certificates, publishes revocations (CRL, OCSP), rolls over its root CA |
+| `vendorca` | a device manufacturer | runs a factory CA, issues factory certificates (IDevIDs), ships device metadata to operators |
+| `egm` | a device (a slot machine) | commissions trust in the operator, bootstraps, renews, survives RAM clears and root rollovers |
+
+The CA behind `estd` is pluggable, selected at runtime by one config field (`ca_backend`): a local, in-process CA
+built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's REST API. See
+[CA backends](#ca-backends).
+
+**Contents:** [Status](#status) · [Build & test](#build--test) · [Running it](#running-it) ·
+[CA backends](#ca-backends) · [Vendor bootstrap](#vendor-bootstrap-factory-certificates) ·
+[Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm) ·
+[Commissioning](#commissioning-on-the-casino-floor-egm-cacerts) ·
+[Bootstrap enrollment](#bootstrap-enrollment-egm-enroll) ·
+[Identity profiles](#identity-profiles-generic-and-gsa-g2s) ·
+[Renewal and RAM clear](#renewal-and-ram-clear-egm-reenroll-egm-ram-clear) ·
+[Publishing revocations](#publishing-revocations-crl-and-ocsp) ·
+[Revoking certificates](#revoking-certificates-estd-revoke) ·
+[Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) · [Docker](#running-via-docker) ·
+[Future work](#future-work) · [Architecture](#architecture)
 
 ## Status
 
@@ -15,22 +35,36 @@ REST API. See [CA backends](#ca-backends) below.
   certificate) per RFC 7030 — that's their bootstrap use case. `/simpleenroll` and `/simplereenroll` require a client
   certificate the server already trusts, and an operational client certificate only ever entitles its holder to a
   certificate for **its own identity** (the same subject attributes — CN, OU and `serialNumber` included — and SAN
-  set) on either endpoint.
+  set) on either endpoint. A device's certificate also renews only while it is still the device's registered
+  identity.
+- **Vendor bootstrap:** per-manufacturer trust pools for device factory certificates (IDevIDs), gated by
+  vendor-supplied device metadata. See [Vendor bootstrap](#vendor-bootstrap-factory-certificates).
 - **Identity profiles:** a bootstrapping device gets exactly the identity its vendor registered for it, never one it
   picks. By default that's `CN=<common_name or serial>`; a vendor of GSA G2S slot machines can opt in to the `gsa-g2s`
   profile, which issues the identity the GSA Network & Security Specification v2.1 prescribes (`CN=<EGM ID>,
   OU=G2S_egm`). See [Identity profiles](#identity-profiles-generic-and-gsa-g2s).
+- **Policy:** keys must be RSA 2048–8192 or ECDSA P-256/P-384/P-521; trust-relevant certificate fields (CA flag, key
+  usage, extended key usage) come from the CA, never the CSR; the CA copies the subject exactly; names in vendor
+  metadata are validated and unique.
 - **Revocation:** estd revokes a device's earlier certificates when the device bootstraps again (e.g. after a RAM
   clear), operators revoke certificates or whole machines with `estd revoke` (key compromise, decommissioning), and
   estd refuses revoked certificates on `/simpleenroll` and `/simplereenroll`. With the `local` or `openssl` CA
-  backend and a `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a separate
-  plain-HTTP listener, so G2S hosts and other relying parties see them too. See
+  backend and a `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a
+  separate plain-HTTP listener, so G2S hosts and other relying parties see them too. See
   [Publishing revocations](#publishing-revocations-crl-and-ocsp).
-- **Vendor bootstrap:** optional per-manufacturer trust pools for device factory certificates (IDevIDs), gated by
-  vendor-supplied device metadata. See [Vendor bootstrap](#vendor-bootstrap-factory-certificates) below.
+- **Root CA key rollover** (RFC 7030 §4.1.3): prepare and cutover phases, with link certificates served from
+  `/cacerts` and machines adopting the new root automatically. Retiring the old root is future work. See
+  [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update).
+- **Device side:** `egm` implements the whole client lifecycle — commissioning (`/cacerts` with fingerprint
+  confirmation), bootstrap with its factory certificate, renewal with a new key each time, RAM clear, and root
+  rollover — and `vendorca` the manufacturer's factory CA. See
+  [Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm).
+- **Robustness:** listener timeouts, a 30-second bound on every CA call (`503` + `Retry-After` when exceeded), fuzz
+  targets for every parser of untrusted input, run in CI on every pull request.
 - **CA backend:** pluggable via `ca_backend` in config — `"local"` (`crypto/x509`-based, default), `"openssl"`
-  (shells out to `openssl ca`), or `"ejbca"` (EJBCA's REST API). See [CA backends](#ca-backends) below; a fourth
-  implementation would be just as easy to add behind the same `ca.CABackend` interface, with no HTTP-layer changes.
+  (shells out to `openssl ca`), or `"ejbca"` (EJBCA's REST API; not verified against a live instance). See
+  [CA backends](#ca-backends); a fourth implementation would be just as easy to add behind the same `ca.CABackend`
+  interface, with no HTTP-layer changes.
 - **Storage:** issued certificates, CSRs, a per-device certificate index and revocation records are written to local
   files (see `internal/store`) — a deliberate placeholder, expected to be swapped for something heavier later.
 
@@ -62,8 +96,8 @@ property: for example, every OCSP answer is either a valid signed response or a 
 error, and the machine never accepts a certificate that isn't for its own key and serial. A failing
 input is saved under the package's `testdata/fuzz/`; committing it keeps it as a regression test.
 
-One external dependency (`golang.org/x/crypto`, for ASN.1 construction) — a narrow, deliberate exception to an
-otherwise stdlib-only codebase, not an oversight; see `AGENTS.md`.
+One external dependency, `golang.org/x/crypto` (its `cryptobyte` package for ASN.1, and `ocsp` for OCSP requests and
+responses) — a narrow, deliberate exception to an otherwise stdlib-only codebase, not an oversight; see `AGENTS.md`.
 
 ## Running it
 
@@ -91,12 +125,13 @@ field reference below.
 | `ca_key_file` | only for `ca_backend: "local"` | The issuing CA's private key (PEM). Not read under `"openssl"`/`"ejbca"` |
 | `openssl_ca` | only for `ca_backend: "openssl"` | `{config_file, openssl_path, extensions_section}` — see below |
 | `ejbca_ca` | only for `ca_backend: "ejbca"` | `{base_url, client_cert_file, client_key_file, ca_name, ca_subject_dn, certificate_profile_name, end_entity_profile_name, server_ca_file?}` — see below |
+| `issued_ext_key_usage` | no | Extended key usage of issued certificates with `ca_backend: "local"`: `["clientAuth"]` (default), add `"serverAuth"` for devices that are also TLS servers (GSA EGMs). openssl and EJBCA set it in their own configuration |
 | `store_dir` | yes | Directory where issued certificates and CSRs are persisted |
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
-| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, gsa_manufacturer_id, trust_anchor_files, device_metadata_file}]` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) |
+| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) and [Identity profiles](#identity-profiles-generic-and-gsa-g2s) |
 
 ### CA backends
 
@@ -739,6 +774,11 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
   an operator approves it.
 - **Signed vendor metadata** and **revocation checking of factory certificates** (see
   [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
+- **Serving a cached CRL.** Each `GET /crl` currently builds its answer from every revocation record; at casino scale
+  that's fine, but it's work an unauthenticated client can trigger at will.
+- **OCSP signature algorithm for GSA.** GSA EGMs must be able to process RSA/SHA-1 OCSP responses; check what estd's
+  responder signs with against the GSA Network & Security Specification §2.6.1.10.
+- **An HA store and a tamper-evident audit log** in place of the file store, for production use.
 
 ## Architecture
 
