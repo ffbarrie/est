@@ -173,6 +173,7 @@ func newIssuerService(cfg *config.Config, caCert *x509.Certificate, key crypto.S
 	opts := revocation.Options{
 		CRLValidity:  time.Duration(r.CRLValidity),
 		OCSPValidity: time.Duration(r.OCSPValidity),
+		OCSPHash:     r.OCSPHash(),
 		CASigner:     key,
 	}
 	if g, ok := gen.(ca.CRLGenerator); ok && key == nil {

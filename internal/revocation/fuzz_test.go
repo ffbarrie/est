@@ -1,17 +1,21 @@
 package revocation
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"errors"
+	"golang.org/x/crypto/cryptobyte"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
 
+	cbasn1 "golang.org/x/crypto/cryptobyte/asn1"
 	"golang.org/x/crypto/ocsp"
 )
 
@@ -51,6 +55,12 @@ func ocspSeeds(f *testing.F, fx *fixture) [][]byte {
 	if err != nil {
 		f.Fatal(err)
 	}
+	plain := seeds[1]
+	seeds = append(seeds,
+		withExtensions(f, plain, [2]any{oidOCSPNonce, nonceValue([]byte("0123456789abcdef"))}),
+		withExtensions(f, plain, [2]any{oidOCSPNonce, nonceValue(nil)}),
+		withExtensions(f, plain, [2]any{asn1.ObjectIdentifier{1, 2, 3}, []byte{5, 0}}, [2]any{oidOCSPNonce, nonceValue([]byte{1})}),
+	)
 	return append(seeds, foreign, []byte{}, []byte{0x30, 0x00}, []byte("garbage"))
 }
 
@@ -66,6 +76,17 @@ func FuzzOCSPResponse(f *testing.F) {
 			t.Fatalf("OCSPResponse returned an error for client input: %v", err)
 		}
 		checkOCSPAnswer(t, fx, der)
+		// A signed answer carries the request's nonce, exactly, or none
+		// if the request had none.
+		if _, err := ocsp.ParseResponse(der, fx.ca.cert); err == nil {
+			want, nerr := requestNonce(req)
+			if nerr != nil {
+				t.Fatalf("signed answer to a request with a malformed nonce")
+			}
+			if got := responseNonce(t, der); !bytes.Equal(got, want) {
+				t.Fatalf("response nonce %x, request nonce %x", got, want)
+			}
+		}
 	})
 }
 
@@ -94,5 +115,28 @@ func FuzzOCSPGet(f *testing.F) {
 			t.Fatalf("GET /ocsp/%q: status %d, Content-Type %q", rest, resp.StatusCode, resp.Header.Get("Content-Type"))
 		}
 		checkOCSPAnswer(t, fx, body)
+	})
+}
+
+// FuzzRequestNonce: the nonce parser reads attacker-controlled requests.
+// Whatever it accepts is one DER OCTET STRING of 1-32 octets (RFC 8954).
+func FuzzRequestNonce(f *testing.F) {
+	fx := newFixture(f)
+	for _, s := range ocspSeeds(f, fx) {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, req []byte) {
+		nonce, err := requestNonce(req)
+		if err != nil || nonce == nil {
+			if nonce != nil {
+				t.Fatal("nonce returned with an error")
+			}
+			return
+		}
+		in := cryptobyte.String(nonce)
+		var n cryptobyte.String
+		if !in.ReadASN1(&n, cbasn1.OCTET_STRING) || !in.Empty() || len(n) == 0 || len(n) > maxNonceLength {
+			t.Fatalf("accepted nonce %x", nonce)
+		}
 	})
 }

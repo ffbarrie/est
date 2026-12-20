@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
+	"github.com/ffbarrie/est/internal/revocation"
 	"log/slog"
 
 	"github.com/ffbarrie/est/internal/config"
@@ -52,17 +55,48 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 	return va, reg, nil
 }
 
+// usesGSA reports whether any vendor's devices are GSA G2S EGMs.
+func usesGSA(cfg *config.Config) bool {
+	for _, v := range cfg.Vendors {
+		if v.IdentityProfile == devices.ProfileGSAG2S {
+			return true
+		}
+	}
+	return false
+}
+
 // checkGSAServerRole: where GSA devices enroll (any vendor with the gsa-g2s
 // identity profile), estd's own TLS certificate must not carry a GSA role,
 // so no EGM can take the certificate service for a G2S host. Deployments
 // without GSA vendors aren't subject to GSA rules.
 func checkGSAServerRole(cfg *config.Config, tlsConfig *tls.Config) error {
-	gsa := false
-	for _, v := range cfg.Vendors {
-		gsa = gsa || v.IdentityProfile == devices.ProfileGSAG2S
-	}
-	if !gsa || len(tlsConfig.Certificates) == 0 || tlsConfig.Certificates[0].Leaf == nil {
+	if !usesGSA(cfg) || len(tlsConfig.Certificates) == 0 || tlsConfig.Certificates[0].Leaf == nil {
 		return nil
 	}
 	return estapi.CheckNotGSAEndEntity(tlsConfig.Certificates[0].Leaf)
+}
+
+// checkGSAOCSP: where GSA devices enroll, OCSP responses must be signed so
+// that every GSA EGM can verify them. GSA Network & Security Specification
+// v2.1 §2.6.1.10 requires EGMs to process only RSA/SHA-1 responses (RSA/
+// SHA-256 is recommended, anything else optional), so estd refuses a
+// non-RSA OCSP key and warns about SHA-256 unless the operator knows its
+// EGMs handle it. Deployments without GSA vendors aren't subject to this.
+func checkGSAOCSP(cfg *config.Config, services []*revocation.Service) error {
+	if !usesGSA(cfg) {
+		return nil
+	}
+	for _, s := range services {
+		pub := s.OCSPSigner()
+		if pub == nil {
+			continue
+		}
+		if _, ok := pub.(*rsa.PublicKey); !ok {
+			return fmt.Errorf("revocation: OCSP for CA %s is signed with a %T key, but GSA EGMs are only required to verify RSA-signed OCSP responses (GSA §2.6.1.10); use an RSA OCSP responder (ocsp_responder_cert_file/key_file) or CA key", s.ID(), pub)
+		}
+		if s.OCSPSignatureAlgorithm() != x509.SHA1WithRSA {
+			slog.Warn("revocation: OCSP responses are signed RSA/SHA-256; GSA EGMs are only required to verify RSA/SHA-1 (GSA §2.6.1.10). Set revocation.ocsp_signature_algorithm to \"sha1\" unless every EGM handles SHA-256", "ca", s.ID())
+		}
+	}
+	return nil
 }

@@ -1,16 +1,21 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"github.com/ffbarrie/est/internal/revocation"
+	"github.com/ffbarrie/est/internal/store"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,5 +114,47 @@ func TestCheckGSAServerRole(t *testing.T) {
 	}
 	if err := checkGSAServerRole(gsa, tlsWith("Certificate Services")); err != nil {
 		t.Errorf("GSA vendor, non-role OU: %v", err)
+	}
+}
+
+// TestCheckGSAOCSP: where GSA devices enroll, OCSP must be RSA-signed (GSA
+// §2.6.1.10); RSA/SHA-256 is allowed with a warning. Other deployments may
+// sign OCSP with anything.
+func TestCheckGSAOCSP(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newService := func(key crypto.Signer, h crypto.Hash) *revocation.Service {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Casino Root CA"},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, _ := x509.ParseCertificate(der)
+		svc, err := revocation.New(cert, st, revocation.Options{CASigner: key, OCSPHash: h})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	rsaSHA1, rsaSHA256, ec := newService(rsaKey, crypto.SHA1), newService(rsaKey, crypto.SHA256), newService(ecKey, 0)
+
+	generic := &config.Config{Vendors: []config.VendorConfig{{ID: "kiosks"}}}
+	gsa := &config.Config{Vendors: []config.VendorConfig{{ID: "acme", IdentityProfile: "gsa-g2s"}}}
+	if err := checkGSAOCSP(generic, []*revocation.Service{ec}); err != nil {
+		t.Errorf("no GSA vendor, ECDSA OCSP: %v", err)
+	}
+	if err := checkGSAOCSP(gsa, []*revocation.Service{rsaSHA1, rsaSHA256}); err != nil {
+		t.Errorf("GSA, RSA OCSP: %v", err)
+	}
+	if err := checkGSAOCSP(gsa, []*revocation.Service{rsaSHA1, ec}); err == nil || !strings.Contains(err.Error(), "RSA") {
+		t.Errorf("GSA, ECDSA OCSP on one root: %v", err)
 	}
 }

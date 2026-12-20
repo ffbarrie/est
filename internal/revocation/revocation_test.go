@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -140,15 +141,37 @@ func TestCRL(t *testing.T) {
 		t.Error("CRL rebuilt although nothing changed")
 	}
 
-	// A new revocation: a new CRL with a larger number, built immediately.
+	// A revocation recorded by another process (estd revoke): the cached
+	// CRL is served until the next look at the store, DefaultCRLRecheck
+	// after the last one; then a new CRL with a larger number.
 	if err := f.st.Revoke(ctx, f.good.SerialNumber, store.Revocation{RevokedAt: clock, Reason: "test"}); err != nil {
 		t.Fatal(err)
 	}
+	clock = clock.Add(DefaultCRLRecheck - time.Second)
+	if cached, _, _ := f.svc.CRL(ctx); !bytes.Equal(cached, der) {
+		t.Error("store scanned again before the recheck interval")
+	}
+	clock = clock.Add(time.Second)
 	der2, _, _ := f.svc.CRL(ctx)
 	crl2 := parseCRL(t, der2, f.ca.cert)
 	if len(crl2.RevokedCertificateEntries) != 2 || crl2.Number.Cmp(first) <= 0 {
 		t.Errorf("after revoke: %d entries, number %v (previous %v)", len(crl2.RevokedCertificateEntries), crl2.Number, first)
 	}
+
+	// A revocation recorded by this process (Invalidate): picked up at once.
+	if err := f.st.Revoke(ctx, f.unknown.SerialNumber, store.Revocation{RevokedAt: clock, Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	f.st.PutCertificate(ctx, f.unknown.SerialNumber, f.unknown.Raw, store.Metadata{}) // so it counts as this CA's
+	f.svc.mu.Lock()
+	delete(f.svc.issued, f.unknown.SerialNumber.Text(16))
+	f.svc.mu.Unlock()
+	f.svc.Invalidate()
+	der2b, _, _ := f.svc.CRL(ctx)
+	if crl := parseCRL(t, der2b, f.ca.cert); len(crl.RevokedCertificateEntries) != 3 {
+		t.Errorf("after Invalidate: %d entries, want 3", len(crl.RevokedCertificateEntries))
+	}
+	crl2 = parseCRL(t, der2b, f.ca.cert)
 
 	// Half the validity passes: refreshed, larger number again — even
 	// within the same second (number = previous + 1).
@@ -408,6 +431,7 @@ func TestOpenSSLStyle(t *testing.T) {
 	if err := f.st.Revoke(ctx, f.good.SerialNumber, store.Revocation{RevokedAt: time.Now(), ReasonCode: 1}); err != nil {
 		t.Fatal(err)
 	}
+	svc.Invalidate() // as estd does after recording a revocation itself
 	if _, _, err := svc.CRL(ctx); err != nil || gen.calls != 2 {
 		t.Errorf("after a revocation: generator called %d times, want 2 (err %v)", gen.calls, err)
 	}
@@ -479,5 +503,68 @@ func TestNew_Errors(t *testing.T) {
 	// Local backend with a delegated responder too.
 	if svc, err := New(f.ca.cert, f.st, Options{CASigner: f.ca.key, ResponderCert: good, ResponderSigner: goodKey}); err != nil || !svc.OCSPEnabled() {
 		t.Errorf("local + delegated responder: %v", err)
+	}
+}
+
+// countingStore counts revocation scans.
+type countingStore struct {
+	store.Store
+	mu    sync.Mutex
+	scans int
+}
+
+func (c *countingStore) ListRevocations(ctx context.Context) ([]store.RevokedCertificate, error) {
+	c.mu.Lock()
+	c.scans++
+	c.mu.Unlock()
+	time.Sleep(5 * time.Millisecond) // a slow scan, so concurrent requests overlap
+	return c.Store.ListRevocations(ctx)
+}
+
+// TestCRL_ScansBounded: however many CRL requests arrive — at once or one
+// after another — the store is scanned at most once per recheck interval.
+func TestCRL_ScansBounded(t *testing.T) {
+	f := newFixture(t)
+	cs := &countingStore{Store: f.st}
+	svc, err := New(f.ca.cert, cs, Options{CASigner: f.ca.key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Now()
+	var clockMu sync.Mutex
+	svc.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return clock }
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := svc.CRL(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	for i := 0; i < 50; i++ {
+		svc.CRL(ctx)
+	}
+	if cs.scans != 1 {
+		t.Errorf("100 requests within the interval: %d scans, want 1", cs.scans)
+	}
+	clockMu.Lock()
+	clock = clock.Add(DefaultCRLRecheck)
+	clockMu.Unlock()
+	for i := 0; i < 50; i++ {
+		svc.CRL(ctx)
+	}
+	if cs.scans != 2 {
+		t.Errorf("after the interval: %d scans, want 2", cs.scans)
+	}
+	svc.Invalidate()
+	svc.CRL(ctx)
+	svc.CRL(ctx)
+	if cs.scans != 3 {
+		t.Errorf("after Invalidate: %d scans, want 3", cs.scans)
 	}
 }

@@ -105,13 +105,19 @@ func run(configPath string) error {
 	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses
-	// (local backend only; enforced by cfg.Validate).
+	// (local and openssl backends; enforced by cfg.Validate).
 	var revServer *http.Server
 	if r := cfg.Revocation; r != nil {
 		svc, err := newRevocationService(cfg, cas, fileStore)
 		if err != nil {
 			return err
 		}
+		if err := checkGSAOCSP(cfg, svc.Services()); err != nil {
+			return err
+		}
+		// estd's own revocations (re-bootstraps) refresh the CRL at once;
+		// estd revoke's, from another process, within a CRL recheck.
+		srv.OnRevoke = svc.Invalidate
 		revServer = &http.Server{
 			Addr:              r.ListenAddr,
 			Handler:           svc.Handler(),

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ffbarrie/est/internal/devices"
@@ -153,5 +154,23 @@ func TestCheckStillRegistered_VendorRemoved(t *testing.T) {
 	csr, _ = x509.ParseCertificateRequest(der)
 	if dev, status, msg := s.checkStillRegistered(req, "simplereenroll", &store.Metadata{Vendor: "acme", DeviceSerial: "AG-1"}, csr); dev == nil {
 		t.Errorf("matching CSR refused: %d %q", status, msg)
+	}
+}
+
+// TestOnRevoke: a re-bootstrap, which revokes the device's earlier
+// certificates, tells the revocation publisher (a cached CRL is rebuilt at
+// once); a first bootstrap revokes nothing and doesn't.
+func TestOnRevoke(t *testing.T) {
+	var calls atomic.Int32
+	f := newVendorTestServerFull(t, true, nil, nil, func(s *Server) { s.OnRevoke = func() { calls.Add(1) } })
+	factoryCert, factoryKey := f.acme.issueFactoryCert(t, "AG-000123")
+	for i, want := range []int32{0, 1, 2} {
+		csr, _ := egmCSR(t, "AG-000123")
+		if status, _ := f.post(t, "simpleenroll", factoryCert, factoryKey, csr); status != http.StatusOK {
+			t.Fatalf("bootstrap %d: %d", i+1, status)
+		}
+		if got := calls.Load(); got != want {
+			t.Errorf("after bootstrap %d: OnRevoke called %d times, want %d", i+1, got, want)
+		}
 	}
 }

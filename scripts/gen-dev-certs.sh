@@ -110,7 +110,8 @@ cat > "$OUT_DIR/config.json" <<EOF
   "cert_validity": "8760h",
   "revocation": {
     "listen_addr": "0.0.0.0:8080",
-    "base_url": "http://localhost:8080"
+    "base_url": "http://localhost:8080",
+    "ocsp_signature_algorithm": "sha1"
   },
   $VENDORS_JSON
 }
@@ -171,8 +172,10 @@ EOF
 
 # A delegated OCSP responder for the openssl backend: estd never holds the
 # CA key there, so OCSP responses are signed by this certificate, which the
-# CA issues for that purpose only (EKU OCSPSigning).
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+# CA issues for that purpose only (EKU OCSPSigning). RSA, because the dev
+# vendor's machines are GSA EGMs, which are only required to verify RSA/SHA-1
+# OCSP responses (hence "ocsp_signature_algorithm": "sha1" in both configs).
+openssl req -newkey rsa:2048 -nodes \
   -keyout "$OUT_DIR/ocsp-responder.key" -out "$OUT_DIR/ocsp-responder.csr" \
   -subj "/CN=estd Dev OCSP Responder" 2>/dev/null
 openssl x509 -req -in "$OUT_DIR/ocsp-responder.csr" \
@@ -198,7 +201,8 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
     "listen_addr": "0.0.0.0:8080",
     "base_url": "http://localhost:8080",
     "ocsp_responder_cert_file": "/etc/estd/ocsp-responder.crt",
-    "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key"
+    "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key",
+    "ocsp_signature_algorithm": "sha1"
   },
   $VENDORS_JSON
 }

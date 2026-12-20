@@ -55,6 +55,7 @@ jobs:
         target:
           - { pkg: ./internal/revocation, name: FuzzOCSPResponse }
           - { pkg: ./internal/revocation, name: FuzzOCSPGet }
+          - { pkg: ./internal/revocation, name: FuzzRequestNonce }
           - { pkg: ./internal/estapi, name: FuzzDecodeCSRBytes }
           - { pkg: ./internal/egm, name: FuzzParseCACertsBody }
           - { pkg: ./internal/egm, name: FuzzAcceptEnrollResponse }
