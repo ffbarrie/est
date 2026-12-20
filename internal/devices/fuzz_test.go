@@ -40,6 +40,13 @@ func FuzzParseMetadata(f *testing.F) {
 					t.Fatalf("record %q claims vendor %q, profile %q", serial, d.Vendor, d.Profile)
 				}
 				cn, ous := d.Identity()
+				if len(serial) > MaxNameLength || len(cn) > MaxNameLength || checkName("cn", cn) != nil {
+					t.Fatalf("record %q accepted with serial %q, CN %q", serial, serial, cn)
+				}
+				if prev, dup := folded[FoldName(cn)]; dup {
+					t.Fatalf("records %q and %q would share CN %q", prev, serial, cn)
+				}
+				folded[FoldName(cn)] = serial
 				if profile == ProfileGeneric {
 					if d.EGMID != "" || cn == "" || ous != nil {
 						t.Fatalf("generic record %q: egm_id %q, identity %q %v", serial, d.EGMID, cn, ous)
@@ -52,10 +59,6 @@ func FuzzParseMetadata(f *testing.F) {
 				if cn != d.EGMID || len(ous) != 1 || ous[0] != OUG2SEGM {
 					t.Fatalf("GSA record %q: identity %q %v", serial, cn, ous)
 				}
-				if prev, dup := folded[FoldEGMID(d.EGMID)]; dup {
-					t.Fatalf("records %q and %q share an EGM ID", prev, serial)
-				}
-				folded[FoldEGMID(d.EGMID)] = serial
 			}
 		}
 	})

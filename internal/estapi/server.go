@@ -6,11 +6,25 @@ import (
 	"crypto/x509"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/devices"
 	"github.com/ffbarrie/est/internal/store"
 )
+
+// DefaultCATimeout is how long estd waits for the CA backend (EJBCA over
+// the network, an openssl process) on one request. The EST listener's
+// write timeout must be longer, or a certificate could be issued and
+// stored but never delivered.
+const DefaultCATimeout = 30 * time.Second
+
+func (s *Server) caTimeout() time.Duration {
+	if s.CATimeout > 0 {
+		return s.CATimeout
+	}
+	return DefaultCATimeout
+}
 
 // Server holds the dependencies shared by the EST HTTP handlers.
 type Server struct {
@@ -38,6 +52,11 @@ type Server struct {
 	// certificates during a root key rollover (RFC 7030 §4.1.3): the new
 	// root and the two link certificates. Nil outside a rollover.
 	RolloverCerts []*x509.Certificate
+
+	// CATimeout bounds each call to the CA backend (issuing, revoking);
+	// zero means DefaultCATimeout. A backend that doesn't answer in time
+	// gets the client a 503 with Retry-After instead of a hung request.
+	CATimeout time.Duration
 
 	// deviceLocks serializes bootstrap enrollments per device (key:
 	// vendor + NUL + device serial). Zero value is ready to use.

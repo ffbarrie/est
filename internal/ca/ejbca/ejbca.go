@@ -86,6 +86,11 @@ type CA struct {
 	endEntityProfileName   string
 }
 
+// ClientTimeout bounds each request to EJBCA. estd also bounds the whole
+// CA call (estapi.DefaultCATimeout); this one keeps calls without that
+// deadline, such as /cacerts, from hanging.
+const ClientTimeout = 30 * time.Second
+
 // NewCA constructs a CA from opts, building an *http.Client configured
 // for TLS client-certificate authentication to EJBCA.
 func NewCA(opts Options) (*CA, error) {
@@ -110,7 +115,7 @@ func NewCA(opts Options) (*CA, error) {
 	return &CA{
 		client: &http.Client{
 			Transport: &http.Transport{TLSClientConfig: tlsConfig},
-			Timeout:   30 * time.Second,
+			Timeout:   ClientTimeout,
 		},
 		baseURL:                strings.TrimRight(opts.BaseURL, "/"),
 		caName:                 opts.CAName,

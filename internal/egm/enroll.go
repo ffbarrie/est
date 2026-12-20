@@ -191,6 +191,13 @@ func (m *Machine) operatorSecureElement() (SecureElement, error) {
 	return GenerateFileSecureElement(path)
 }
 
+// EnrollTimeout is how long the machine waits for an enrollment answer.
+// Issuing can take a server a while (estd gives its CA up to 30 s and
+// answers 503 + Retry-After after that, within its 60 s write timeout), so
+// the machine waits longer than any of that: giving up first would turn
+// the server's answer into a lost response.
+const EnrollTimeout = 90 * time.Second
+
 // estClient builds an HTTPS client for the operator's EST server. The
 // server is authenticated against the operator trust anchors only (with any
 // operator intermediates from the commissioning /cacerts response as
@@ -246,7 +253,7 @@ func (m *Machine) estClient(serverURL string, anchors []*x509.Certificate, clien
 		},
 	}
 	return &http.Client{
-		Timeout:   30 * time.Second,
+		Timeout:   EnrollTimeout,
 		Transport: &http.Transport{Proxy: nil, TLSClientConfig: cfg},
 	}, nil
 }

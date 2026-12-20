@@ -127,8 +127,8 @@ func newVendorTestServerWithStore(t *testing.T, withRegistry bool, st store.Stor
 }
 
 // newVendorTestServerFull also lets the test wrap the CA backend (nil:
-// the plain local CA).
-func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wrapCA func(ca.CABackend) ca.CABackend) vendorFixture {
+// the plain local CA) and adjust the server before it starts.
+func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wrapCA func(ca.CABackend) ca.CABackend, opts ...func(*Server)) vendorFixture {
 	t.Helper()
 	f := vendorFixture{op: newTestCA(t), acme: newTestCA(t), other: newTestCA(t), storeDir: t.TempDir()}
 
@@ -174,6 +174,9 @@ func newVendorTestServerFull(t *testing.T, withRegistry bool, st store.Store, wr
 		f.acmeMeta, f.otherMeta = acmeFile, otherFile
 	}
 
+	for _, opt := range opts {
+		opt(srv)
+	}
 	f.ts = httptest.NewUnstartedServer(srv.Handler())
 	pool := x509.NewCertPool()
 	for _, c := range []*x509.Certificate{f.op.cert, f.acme.cert, f.other.cert} {

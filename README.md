@@ -105,6 +105,12 @@ private key live: `"local"` is fully offline (both in this process), `"openssl"`
 cert read locally, key never leaves the `openssl` subprocess), `"ejbca"` is fully remote (both fetched from EJBCA
 over HTTPS, nothing CA-related stored locally at all).
 
+Each CA call (issuing, revoking) gets 30 seconds. A backend that doesn't answer in time — a hung `openssl` process, an
+unreachable EJBCA — gets the client a `503` with `Retry-After` (RFC 7030 §4.2.3), and nothing is stored, so the retry is
+safe. The EST listener's write timeout (60 s) outlasts that, so a certificate is never issued and stored but cut off
+on the way to the client, and `egm` waits up to 90 s for an enrollment answer, longer than both. With the openssl
+backend a timed-out `openssl ca` is killed.
+
 - **`"local"`** (default) — signs in-process via `crypto/x509`, no external process. `ca_key_file` is required in
   this mode; the server process holds the CA private key in memory. See
   [config.example.json](config.example.json) for a full example.
@@ -218,6 +224,12 @@ manufacturer is implicit — a record's vendor is whichever vendor's file it cam
 What else a record holds depends on the vendor's `identity_profile` (see
 [Identity profiles](#identity-profiles-generic-and-gsa-g2s)): with the default `generic` profile, an optional
 `common_name`; with `gsa-g2s`, as above, the machine's `egm_id`.
+
+Serials and common_names end up in operator certificates, and vendors are only semi-trusted, so a metadata file is
+refused (at startup, or kept at the previous version on reload) unless each `serial_number` and `common_name` is 1–64
+printable ASCII characters (RFC 5280's bound for a CN and a subject serialNumber) without leading or trailing spaces,
+and the CN every device would get — its `common_name`, `egm_id` or serial — is unique within the vendor, also ignoring
+case and runs of spaces, which X.509 name matching ignores.
 
 The factory certificate proves the device is genuine; the metadata proves it was shipped to this operator. A
 `/simpleenroll` authenticated with a vendor's factory certificate succeeds only if **all** of these hold:
@@ -404,6 +416,8 @@ changes an identity either, even attributes Go's `pkix.Name` has no field for (e
 **For every vendor:**
 
 - **Keys.** RSA 2048–8192 bits or ECDSA P-256/P-384/P-521, checked before any CA backend (`400` otherwise).
+- **Names.** Serials and common_names are 1–64 printable ASCII characters, and CNs are unique within the vendor (see
+  the metadata rules above).
 - **Extended key usage** comes from the CA, never the CSR: `issued_ext_key_usage` for the local CA (default
   `["clientAuth"]`), the extensions section of openssl.cnf for openssl, the certificate profile for EJBCA. Devices that
   are also TLS servers need `serverAuth` too.

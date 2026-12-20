@@ -176,10 +176,12 @@ func parseMetadataFile(vendorID, profile, manufacturerID, path string) (map[stri
 
 // parseMetadata parses one vendor's metadata file contents. Vendors are
 // only semi-trusted, so FuzzParseMetadata exercises this path. Every device
-// needs a unique serial number. With the gsa-g2s profile it also needs a
-// valid EGM ID with the vendor's manufacturer prefix, unique even after
-// case and space folding (and no common_name); with the generic profile no
-// egm_id is allowed.
+// needs a unique serial number (1-64 printable ASCII characters). With the
+// gsa-g2s profile it also needs a valid EGM ID with the vendor's
+// manufacturer prefix (and no common_name); with the generic profile an
+// optional common_name (1-64 printable ASCII characters) and no egm_id.
+// The CN each device would get is unique within the vendor, even after
+// case and space folding (FoldName).
 func parseMetadata(vendorID, profile, manufacturerID string, data []byte) (map[string]*Device, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -189,11 +191,14 @@ func parseMetadata(vendorID, profile, manufacturerID string, data []byte) (map[s
 	}
 
 	devices := make(map[string]*Device, len(mf.Devices))
-	egmIDs := make(map[string]string, len(mf.Devices)) // folded EGM ID -> serial
+	cns := make(map[string]string, len(mf.Devices)) // folded CN -> serial
 	for i := range mf.Devices {
 		d := mf.Devices[i]
 		if d.SerialNumber == "" {
 			return nil, fmt.Errorf("device #%d has no serial_number", i+1)
+		}
+		if err := checkName("serial_number", d.SerialNumber); err != nil {
+			return nil, fmt.Errorf("device #%d: %w", i+1, err)
 		}
 		if _, dup := devices[d.SerialNumber]; dup {
 			return nil, fmt.Errorf("duplicate serial_number %q", d.SerialNumber)
@@ -205,15 +210,26 @@ func parseMetadata(vendorID, profile, manufacturerID string, data []byte) (map[s
 			if err := CheckEGMID(d.EGMID, manufacturerID); err != nil {
 				return nil, fmt.Errorf("device %q: %w", d.SerialNumber, err)
 			}
-			folded := FoldEGMID(d.EGMID)
-			if other, dup := egmIDs[folded]; dup {
-				return nil, fmt.Errorf("devices %q and %q have the same egm_id (ignoring case and spaces): %q", other, d.SerialNumber, d.EGMID)
+		} else {
+			if d.EGMID != "" {
+				return nil, fmt.Errorf("device %q: egm_id is only for vendors with the %s identity profile", d.SerialNumber, ProfileGSAG2S)
 			}
-			egmIDs[folded] = d.SerialNumber
-		} else if d.EGMID != "" {
-			return nil, fmt.Errorf("device %q: egm_id is only for vendors with the %s identity profile", d.SerialNumber, ProfileGSAG2S)
+			if d.CommonName != "" {
+				if err := checkName("common_name", d.CommonName); err != nil {
+					return nil, fmt.Errorf("device %q: %w", d.SerialNumber, err)
+				}
+			}
 		}
-		d.Vendor, d.Profile = vendorID, profile
+		d.Profile = profile
+		// Every device's CN — EGM ID, common_name or serial — is unique
+		// within the vendor, also ignoring case and spaces.
+		cn, _ := d.Identity()
+		folded := FoldName(cn)
+		if other, dup := cns[folded]; dup {
+			return nil, fmt.Errorf("devices %q and %q would get the same CN (ignoring case and spaces): %q", other, d.SerialNumber, cn)
+		}
+		cns[folded] = d.SerialNumber
+		d.Vendor = vendorID
 		devices[d.SerialNumber] = &d
 	}
 	return devices, nil

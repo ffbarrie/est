@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/ffbarrie/est/internal/ca"
 )
@@ -162,7 +163,15 @@ func (c *CA) runCA(ctx context.Context, args ...string) ([]byte, error) {
 	defer unlock()
 
 	cmd := exec.CommandContext(ctx, c.opensslPath, append([]string{"ca"}, args...)...)
+	// When ctx ends the process is killed; don't then wait on output pipes
+	// something it started may still hold open (a wrapper script's child).
+	cmd.WaitDelay = 2 * time.Second
 	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		// Killed for the deadline or cancellation: report that, not
+		// "signal: killed", so callers can tell a timeout from a failure.
+		return output, fmt.Errorf("openssl: openssl ca: %w", ctx.Err())
+	}
 	if err != nil {
 		return output, fmt.Errorf("openssl: openssl ca failed: %w: %s", err, string(output))
 	}

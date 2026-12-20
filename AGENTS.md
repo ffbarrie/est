@@ -158,6 +158,12 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   a changed identity is 403 with "bootstrap again". Subjects are never re-encoded: the
   local CA issues with `RawSubject` from the CSR, and `egm reenroll` sends the current
   certificate's `RawSubject`.
+- **Timeouts nest: CA call < listener write < client.** estapi bounds each CA call with
+  `Server.CATimeout` (default `DefaultCATimeout`, 30 s; a timeout, ours or a backend
+  client's, is 503 + Retry-After, nothing stored). The EST listener's WriteTimeout
+  (`newESTServer`, 60 s) must exceed it (`TestNewESTServer_Timeouts`), and `egm`'s
+  `EnrollTimeout` (90 s) exceeds that. The openssl backend kills `openssl ca` when the
+  context ends (`WaitDelay`, deadline error wrapped).
 - **estd stays general; GSA is an opt-in identity profile.** Each vendor's
   `identity_profile` (`devices.ProfileGeneric` default, `devices.ProfileGSAG2S`) decides
   the identity bootstrap issues, via `devices.Device.Identity()`; `checkBootstrapSubject`
@@ -166,7 +172,9 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   the CA to change CN/OU). Generic: CN = record `common_name` or the serial, no OU, no
   `egm_id`. gsa-g2s: the vendor needs `gsa_manufacturer_id` (3 chars A-Z/0-9, unique) and
   each record an `egm_id` (`[A-Z0-9]{3}_[ -~]{1,28}`, the vendor's prefix, unique even after
-  `devices.FoldEGMID` case/space folding); CN = egm_id, OU = G2S_egm. `checkKeyPolicy` (RSA
+  `devices.FoldName` case/space folding); CN = egm_id, OU = G2S_egm. For every profile,
+  serials and common_names are 1-64 printable ASCII (`checkName`) and each device's CN
+  (`Device.Identity()`) is unique within the vendor after `FoldName`. `checkKeyPolicy` (RSA
   2048-8192, ECDSA P-256/384/521) runs before any CA backend for everyone. Issued EKU is CA
   config (`issued_ext_key_usage`, default clientAuth), never the CSR. GSA-only code lives in
   `internal/estapi/gsa.go`; estd applies `CheckNotGSAEndEntity` to its own server

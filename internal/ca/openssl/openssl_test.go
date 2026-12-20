@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func opensslBinary(t *testing.T) string {
@@ -292,5 +294,28 @@ func TestLoadCACertificate_Errors(t *testing.T) {
 	}
 	if _, err := LoadCACertificate(garbagePath); err == nil {
 		t.Error("LoadCACertificate: expected error for non-PEM content, got nil")
+	}
+}
+
+// TestIssueCertificate_HungOpenSSL: when the caller's deadline passes, a
+// hung openssl is killed and IssueCertificate returns promptly with the
+// deadline error — even if something the process started still holds its
+// output open (here a wrapper script's sleeping child).
+func TestIssueCertificate_HungOpenSSL(t *testing.T) {
+	c := newTestCA(t)
+	hung := filepath.Join(t.TempDir(), "hung-openssl")
+	if err := os.WriteFile(hung, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.opensslPath = hung
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.IssueCertificate(ctx, genCSR(t, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "slow"}}))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("returned after %v", d)
 	}
 }

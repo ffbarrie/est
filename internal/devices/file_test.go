@@ -126,6 +126,49 @@ func TestFileRegistry_GenericProfile(t *testing.T) {
 	}
 }
 
+// TestParseMetadata_NameRules: serials and common_names go into operator
+// certificate subjects, so they're 1-64 printable ASCII characters without
+// leading or trailing spaces, and the CN each device would get (common_name,
+// serial or EGM ID) is unique within the vendor, also ignoring case and
+// spaces.
+func TestParseMetadata_NameRules(t *testing.T) {
+	long := strings.Repeat("x", MaxNameLength)
+	ok := map[string]string{
+		"64-character common_name":     `[{"serial_number": "K-1", "common_name": "` + long + `"}]`,
+		"64-character serial":          `[{"serial_number": "` + long + `"}]`,
+		"inner spaces and punctuation": `[{"serial_number": "K-1", "common_name": "Kiosk 1 (east) #2"}]`,
+		"distinct CNs":                 `[{"serial_number": "K-1"}, {"serial_number": "K-2", "common_name": "K-3"}, {"serial_number": "K-3", "common_name": "K-1x"}]`,
+	}
+	for name, devs := range ok {
+		if _, err := parseMetadata("kio", ProfileGeneric, "", []byte(`{"devices": `+devs+`}`)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	bad := map[string]string{
+		"65-character common_name":            `[{"serial_number": "K-1", "common_name": "` + long + `x"}]`,
+		"65-character serial":                 `[{"serial_number": "` + long + `x"}]`,
+		"control character":                   `[{"serial_number": "K-1", "common_name": "kiosk\u0000"}]`,
+		"newline in serial":                   `[{"serial_number": "K-1\n"}]`,
+		"non-ASCII (look-alike)":              `[{"serial_number": "K-1", "common_name": "kiоsk"}]`,
+		"leading space":                       `[{"serial_number": "K-1", "common_name": " kiosk"}]`,
+		"trailing space":                      `[{"serial_number": "K-1 "}]`,
+		"same common_name":                    `[{"serial_number": "K-1", "common_name": "kiosk"}, {"serial_number": "K-2", "common_name": "kiosk"}]`,
+		"common_name differing in case":       `[{"serial_number": "K-1", "common_name": "Kiosk"}, {"serial_number": "K-2", "common_name": "kiosk"}]`,
+		"common_name equal to another serial": `[{"serial_number": "K-1"}, {"serial_number": "K-2", "common_name": "k-1"}]`,
+		"serials differing in case":           `[{"serial_number": "k-1"}, {"serial_number": "K-1"}]`,
+		"spaces collapse":                     `[{"serial_number": "K-1", "common_name": "a  b"}, {"serial_number": "K-2", "common_name": "a b"}]`,
+	}
+	for name, devs := range bad {
+		if _, err := parseMetadata("kio", ProfileGeneric, "", []byte(`{"devices": `+devs+`}`)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Serials are checked with the GSA profile too.
+	if _, err := parseMetadata("acme", ProfileGSAG2S, "ACM", []byte(`{"devices": [{"serial_number": "`+long+`x", "egm_id": "ACM_1"}]}`)); err == nil {
+		t.Error("gsa-g2s: 65-character serial accepted")
+	}
+}
+
 // TestDeviceIdentity: the profile alone decides the identity; a stray EGM ID
 // never gives a generic device a GSA role.
 func TestDeviceIdentity(t *testing.T) {
@@ -151,7 +194,7 @@ func TestCheckEGMID(t *testing.T) {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	if FoldEGMID(" ACM_A  b ") != FoldEGMID("acm_a b") || FoldEGMID("ACM_ A") == FoldEGMID("ACM_A") {
+	if FoldName(" ACM_A  b ") != FoldName("acm_a b") || FoldName("ACM_ A") == FoldName("ACM_A") {
 		t.Error("folding")
 	}
 }

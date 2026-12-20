@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -101,18 +102,7 @@ func run(configPath string) error {
 		}
 	}
 
-	// Timeouts keep slow or idle clients from holding connections on the
-	// port every machine enrolls through. Requests are small (a CSR is
-	// capped at 64 KiB) and answered at once.
-	httpServer := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-	}
+	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses
 	// (local backend only; enforced by cfg.Validate).
@@ -164,4 +154,22 @@ func run(configPath string) error {
 		}
 	}
 	return runErr
+}
+
+// newESTServer builds the EST listener. Timeouts keep slow or idle clients
+// from holding connections on the port every machine enrolls through;
+// requests are small (a CSR is capped at 64 KiB). The write timeout covers
+// the whole handler, so it must outlast the CA backend call
+// (estapi.DefaultCATimeout): otherwise a certificate could be issued and
+// stored but the response cut off.
+func newESTServer(addr string, h http.Handler, tlsConfig *tls.Config) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      2 * estapi.DefaultCATimeout,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
