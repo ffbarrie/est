@@ -163,6 +163,14 @@ func TestParseMetadata_NameRules(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	// EGM IDs follow GSA's pattern, not the generic name rules: spaces are
+	// allowed anywhere after the '_', and uniqueness ignores them.
+	if _, err := parseMetadata("acme", ProfileGSAG2S, "ACM", []byte(`{"devices": [{"serial_number": "0", "egm_id": "ACM_0 "}]}`)); err != nil {
+		t.Errorf("EGM ID with a trailing space: %v", err)
+	}
+	if _, err := parseMetadata("acme", ProfileGSAG2S, "ACM", []byte(`{"devices": [{"serial_number": "0", "egm_id": "ACM_0 "}, {"serial_number": "1", "egm_id": "ACM_0"}]}`)); err == nil {
+		t.Error("EGM IDs differing only in a trailing space accepted")
+	}
 	// Serials are checked with the GSA profile too.
 	if _, err := parseMetadata("acme", ProfileGSAG2S, "ACM", []byte(`{"devices": [{"serial_number": "`+long+`x", "egm_id": "ACM_1"}]}`)); err == nil {
 		t.Error("gsa-g2s: 65-character serial accepted")

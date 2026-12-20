@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"devices\": [{\"serial_number\": \"0\", \"egm_id\": \"ACM_0 \"}]}")
