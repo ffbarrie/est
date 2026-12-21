@@ -11,6 +11,8 @@
 //	vendorca ship   -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...] [-model M] [-attr k=v ...]
 //	vendorca unship -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...]
 //	vendorca metadata-signer -dir <pki-dir> [-renew]
+//	vendorca revoke -dir <pki-dir> -serial AG-000123 [-reason keyCompromise] [-crl acme-crl.pem]
+//	vendorca crl    -dir <pki-dir> -out acme-crl.pem [-validity 720h]
 //
 // ship and unship sign the operator's device list (see internal/vendorpki)
 // when the PKI has a metadata signer, which init creates; metadata-signer
@@ -30,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ffbarrie/est/internal/egm"
 	"github.com/ffbarrie/est/internal/estclient"
@@ -49,6 +52,8 @@ Commands:
   ship   tell an operator which machines to expect (writes its device metadata file)
   unship remove machines from an operator's metadata (transfer or retirement)
   metadata-signer  issue (or -renew) the certificate that signs device lists; init creates one
+  revoke  revoke a machine's factory certificate (a stolen or cloned identity)
+  crl     write the CRL file operators load (estd vendors[].crl_file)
 
 Run "vendorca <command> -h" for a command's flags.
 `
@@ -71,6 +76,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUnship(args[1:], stdout, stderr)
 	case "metadata-signer":
 		return runMetadataSigner(args[1:], stdout, stderr)
+	case "revoke":
+		return runRevoke(args[1:], stdout, stderr)
+	case "crl":
+		return runCRL(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -124,6 +133,63 @@ func runMetadataSigner(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Metadata signer: %s, valid until %s\n", cert.Subject, cert.NotAfter.UTC().Format("2006-01-02"))
 	fmt.Fprintln(stdout, "Lists already shipped keep their signature; re-ship (or unship) to sign one with this signer.")
+	return 0
+}
+
+func runRevoke(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "factory PKI directory (required)")
+	serial := fs.String("serial", "", "the machine whose factory certificate to revoke (required)")
+	reason := fs.String("reason", "keyCompromise", "RFC 5280 reason: unspecified, keyCompromise, affiliationChanged, superseded, cessationOfOperation")
+	crlOut := fs.String("crl", "", "also write the CRL file for operators here (as vendorca crl -out)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	code, ok := vendorpki.RevocationReasons[*reason]
+	if *dir == "" || *serial == "" || !ok {
+		fmt.Fprintln(stderr, "vendorca revoke: -dir and -serial are required, and -reason must be one of the listed reasons")
+		fs.Usage()
+		return 2
+	}
+	rec, err := vendorpki.Revoke(*dir, *serial, code)
+	if err != nil {
+		fmt.Fprintln(stderr, "vendorca revoke:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Revoked the factory certificate of %s (serial %s, %s).\n", rec.DeviceSerial, rec.CertSerial, *reason)
+	if *crlOut == "" {
+		fmt.Fprintln(stdout, "Operators see it once you write and ship a new CRL file (vendorca crl).")
+		return 0
+	}
+	return writeCRL(*dir, *crlOut, 0, stdout, stderr, "vendorca revoke")
+}
+
+func runCRL(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("crl", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "factory PKI directory (required)")
+	out := fs.String("out", "", "CRL file to write, for operators (estd vendors[].crl_file) (required)")
+	validity := fs.Duration("validity", vendorpki.DefaultCRLValidity, "time until the CRLs' nextUpdate")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" || *out == "" || *validity <= 0 {
+		fmt.Fprintln(stderr, "vendorca crl: -dir and -out are required, and -validity must be positive")
+		fs.Usage()
+		return 2
+	}
+	return writeCRL(*dir, *out, *validity, stdout, stderr, "vendorca crl")
+}
+
+func writeCRL(dir, out string, validity time.Duration, stdout, stderr io.Writer, cmd string) int {
+	info, err := vendorpki.WriteCRL(dir, out, validity)
+	if err != nil {
+		fmt.Fprintln(stderr, cmd+":", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "CRL file: %s (CRL number %d, %d revoked factory certificate(s), next update %s)\n",
+		out, info.Number, info.Revoked, info.NextUpdate.Format(time.RFC3339))
 	return 0
 }
 

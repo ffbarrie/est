@@ -1,6 +1,7 @@
 package devices
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,4 +174,81 @@ func fuzzSigner(f *testing.F) (*x509.Certificate, *x509.Certificate, *ecdsa.Priv
 		f.Fatal(err)
 	}
 	return root, signer, k.(*ecdsa.PrivateKey)
+}
+
+// FuzzParseFactoryCRLs: a vendor CRL file is attacker-reachable (anyone
+// who can write the file). Whatever ParseFactoryCRLs accepts must consist
+// of CRLs the vendor's CAs actually signed — here, the seeds' — each from
+// the root or its issuing CA, with a CRL number.
+func FuzzParseFactoryCRLs(f *testing.F) {
+	root := fixtureCert(f, "root.pem")
+	issuing := fixtureCert(f, "issuing.pem")
+	device := fixtureCert(f, "device.pem")
+	rootKey, issuingKey := fixtureKey(f, "root.key"), fixtureKey(f, "issuing.key")
+	now := time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC)
+	signed := map[string]bool{}
+	mk := func(issuer *x509.Certificate, key crypto.Signer, number int64, revoked ...*big.Int) []byte {
+		tmpl := &x509.RevocationList{Number: big.NewInt(number), ThisUpdate: now.Add(-time.Hour), NextUpdate: now.Add(30 * 24 * time.Hour)}
+		for _, s := range revoked {
+			tmpl.RevokedCertificateEntries = append(tmpl.RevokedCertificateEntries,
+				x509.RevocationListEntry{SerialNumber: s, RevocationTime: now.Add(-2 * time.Hour), ReasonCode: 1})
+		}
+		der, err := x509.CreateRevocationList(rand.Reader, tmpl, issuer, key)
+		if err != nil {
+			f.Fatal(err)
+		}
+		parsed, err := x509.ParseRevocationList(der)
+		if err != nil {
+			f.Fatal(err)
+		}
+		// The signed content, not the signature: worker processes re-sign
+		// the seeds, and ECDSA signatures are randomized.
+		sum := sha256.Sum256(parsed.RawTBSRevocationList)
+		signed[hex.EncodeToString(sum[:])] = true
+		return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})
+	}
+	issuingPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuing.Raw})
+	valid := append(append(append([]byte{}, issuingPEM...), mk(issuing, issuingKey, 3, device.SerialNumber)...), mk(root, rootKey, 3)...)
+	if _, err := ParseFactoryCRLs(valid, []*x509.Certificate{root}, now); err != nil {
+		f.Fatalf("the valid seed doesn't parse, so the property would be vacuous: %v", err)
+	}
+	f.Add(valid)
+	f.Add(append(append([]byte{}, issuingPEM...), mk(issuing, issuingKey, 4)...))
+	f.Add(mk(root, rootKey, 5, issuing.SerialNumber))
+	f.Add(append(append([]byte{}, issuingPEM...), fixturePEM(f, "crl-no-number.pem")...))
+	f.Add([]byte("-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		crls, err := ParseFactoryCRLs(data, []*x509.Certificate{root}, now)
+		if err != nil {
+			if crls != nil {
+				t.Fatal("result returned with an error")
+			}
+			return
+		}
+		for _, c := range crls.CRLs() {
+			tbs := sha256.Sum256(c.CRL.RawTBSRevocationList)
+			if !signed[hex.EncodeToString(tbs[:])] {
+				t.Fatalf("accepted a CRL the vendor never signed: %x", tbs)
+			}
+			if c.Key != issuerKey(root) && c.Key != issuerKey(issuing) {
+				t.Fatalf("accepted a CRL from %s", c.Issuer.Subject)
+			}
+			if c.CRL.Number == nil || c.Number != c.CRL.Number.Uint64() {
+				t.Fatalf("CRL number %v / %d", c.CRL.Number, c.Number)
+			}
+		}
+		// Check never panics on the real chain.
+		crls.Check([]*x509.Certificate{device, issuing, root}, now)
+	})
+}
+
+func fixtureKey(f *testing.F, name string) crypto.Signer {
+	f.Helper()
+	b, _ := pem.Decode(fixturePEM(f, name))
+	k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+	if err != nil {
+		f.Fatal(err)
+	}
+	return k.(crypto.Signer)
 }

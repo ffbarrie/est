@@ -41,7 +41,7 @@ func loadVendors(cfg *config.Config, seq devices.SequenceStore) (*estapi.VendorA
 	}
 	for _, v := range cfg.Vendors {
 		slog.Info("vendor bootstrap trust enabled", "vendor", v.ID, "name", v.Name,
-			"anchors", len(anchors[v.ID]), "metadata", v.DeviceMetadataFile, "require_signed_metadata", v.RequireSignedMetadata)
+			"anchors", len(anchors[v.ID]), "metadata", v.DeviceMetadataFile, "require_signed_metadata", v.RequireSignedMetadata, "crl_file", v.CRLFile)
 	}
 	return va, reg, nil
 }
@@ -63,6 +63,7 @@ func metadataSources(cfg *config.Config, seq devices.SequenceStore) (map[string]
 		sources[v.ID] = devices.Source{
 			Path: v.DeviceMetadataFile, Profile: v.IdentityProfile, ManufacturerID: v.GSAManufacturerID,
 			Anchors: anchors[v.ID], RequireSigned: v.RequireSignedMetadata, Operator: cfg.OperatorID, Sequences: seq,
+			CRLPath: v.CRLFile,
 		}
 	}
 	return anchors, sources, nil
