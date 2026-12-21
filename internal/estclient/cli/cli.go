@@ -8,7 +8,7 @@
 //	vendorca sign          -dir <pki> -csr req.pem -serial S -out chain.pem
 //	<name> factory-install -dir <dir> -chain chain.pem [-root <vendor-root.crt>]
 //	<name> cacerts         -dir <dir> -server https://est.example:8443 [-fingerprint <sha256>]
-//	<name> enroll          -dir <dir> [-server <url>]        bootstrap enrollment (RFC 7030 §4.2.1)
+//	<name> enroll          -dir <dir> [-server <url>] [-wait 30m]  bootstrap enrollment (RFC 7030 §4.2.1)
 //	<name> reenroll        -dir <dir> [-server <url>]        renewal (RFC 7030 §4.2.2), rekeying
 //	<name> cacerts-update  -dir <dir> [-server <url>]        root rollover (RFC 7030 §4.1.3)
 //	<name> ram-clear       -dir <dir> [-yes]                 back to factory state
@@ -17,7 +17,10 @@
 // cacerts is RFC 7030 §4.1.1 bootstrap distribution: without -fingerprint,
 // the fingerprint is shown and the technician is asked to compare it with
 // the operator's published value. reenroll checks for a root rollover
-// first, as cacerts-update does.
+// first, as cacerts-update does. If the server holds an enrollment for an
+// operator's approval (202 + Retry-After, RFC 7030 §4.2.3), enroll exits 3,
+// or with -wait keeps asking with the same key until approved, refused or
+// out of time.
 package cli
 
 import (
@@ -71,6 +74,7 @@ Commands:
   factory-install  install the factory certificate chain issued by the factory CA
   cacerts          on site: fetch /cacerts, confirm the operator CA fingerprint, store it
   enroll           bootstrap-enroll with the factory identity: get the operator certificate
+                   (exit 3: held for the operator's approval; -wait keeps asking)
   reenroll         renew the operator certificate (new key), authenticating with the current one;
                    adopts a new operator root first if one is being rolled out
   cacerts-update   adopt a new operator root vouched for by the current one, drop a retired one (root rollover)
@@ -343,16 +347,20 @@ func (p *Program) runEnroll(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", "", "device directory (required)")
 	server := fs.String("server", "", "EST server base URL (default: the one used at commissioning)")
+	wait := fs.Duration("wait", 0, "if the server holds the request for approval (202), keep asking, as its Retry-After says, for up to this long (e.g. 30m)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" {
-		fmt.Fprintln(stderr, p.Name+" enroll: -dir is required")
+	if *dir == "" || *wait < 0 {
+		fmt.Fprintln(stderr, p.Name+" enroll: -dir is required, and -wait must not be negative")
 		fs.Usage()
 		return 2
 	}
 	m := p.Open(*dir)
-	cert, err := m.BootstrapEnroll(context.Background(), *server)
+	enroll := func(ctx context.Context) (*x509.Certificate, error) { return m.BootstrapEnroll(ctx, *server) }
+	cert, err := enrollWaiting(context.Background(), enroll, *wait, sleepCtx, func(d time.Duration) {
+		fmt.Fprintf(stdout, "Awaiting operator approval; asking again in %s.\n", d)
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, p.Name+" enroll:", err)
 		var pending *estclient.PendingError
@@ -479,4 +487,41 @@ func (p *Program) runRAMClear(args []string, stdin io.Reader, stdout, stderr io.
 	}
 	fmt.Fprintf(stdout, "RAM cleared %s: back to factory state. Re-commission with %s cacerts, then %s enroll.\n", serial, p.Name, p.Name)
 	return 0
+}
+
+// enrollWaiting runs enroll; while the server holds the request for
+// approval (PendingError) it waits as the server's Retry-After says (at
+// least a second, never past wait) and asks again, with the same key. With
+// wait 0 it asks once. It returns the last PendingError when time runs out.
+func enrollWaiting(ctx context.Context, enroll func(context.Context) (*x509.Certificate, error), wait time.Duration,
+	sleep func(context.Context, time.Duration) error, waiting func(time.Duration)) (*x509.Certificate, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		cert, err := enroll(ctx)
+		var pending *estclient.PendingError
+		if !errors.As(err, &pending) {
+			return cert, err
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return nil, err
+		}
+		d := max(pending.RetryAfter, time.Second)
+		d = min(d, left)
+		waiting(d)
+		if serr := sleep(ctx, d); serr != nil {
+			return nil, err
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

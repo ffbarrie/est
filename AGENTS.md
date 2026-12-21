@@ -38,7 +38,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, rollover [status]
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status]
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
@@ -156,6 +156,16 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   a device doesn't stop a new bootstrap while it's in vendor metadata; decommissioning
   also needs `vendorca unship` (the command warns). For the local backend the CLI never
   loads the CA key (the store is the local CA's revocation state).
+- **Operator approval holds bootstraps, never renewals** (`internal/estapi/approval.go`, `cmd/estd/approve.go`).
+  A vendor's `require_approval` (`none` default, `rebootstrap`, `all`) decides which bootstraps wait;
+  `Server.holdForApproval` runs inside `lockDevice`, right after `CertificatesForDevice` (which tells a re-bootstrap
+  from a first bootstrap), after `checkKeyPolicy` (refused keys are never queued) and before anything is issued or
+  revoked. A held request is 202 + Retry-After and an `ApprovalRequest` in the store (`approvals/<id>.json`, id from
+  vendor, serial and the SHA-256 of the CSR's SubjectPublicKeyInfo; created with an exclusive link). An approval is for
+  that device **and key** only, valid until `ApprovedUntil` (`approval.validity`, 24h), and consumed (deleted) only
+  after issuance and revocation succeed; a lapsed one goes back to pending; a denied one is 403 for good. At most
+  `maxPendingPerDevice` (5) new requests wait per device (429). The client keeps its operator key across attempts,
+  which is what makes key-bound approval work; `enroll -wait` (`cli.enrollWaiting`) retries as Retry-After says.
 - **Enrollment identity check is intentionally simple** (`internal/estapi/identity.go`),
   and applies to operational clients on **both** `/simpleenroll` and `/simplereenroll`:
   the same subject attributes (every type and value, compared as a sorted multiset

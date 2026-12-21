@@ -258,6 +258,13 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		}
 	}
 
+	// The vendor's approval policy: a held request gets 202 (or 403 if the
+	// operator denied it) and goes no further.
+	consumeApproval, ok := s.holdForApproval(w, r, dev, csr, len(prior) > 0)
+	if !ok {
+		return
+	}
+
 	meta := requestMetadata(r, peer)
 	meta.Vendor = dev.Vendor
 	meta.DeviceSerial = dev.SerialNumber
@@ -309,6 +316,9 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		slog.Info("bootstrap enrollment", "vendor", dev.Vendor, "device_serial", dev.SerialNumber,
 			"cert_serial", cert.SerialNumber.Text(16), "subject", cert.Subject.String())
 	}
+	// Only now that everything succeeded: a request that failed after
+	// issuance retries under the same approval.
+	consumeApproval()
 	s.respondWithCert(w, cert)
 }
 

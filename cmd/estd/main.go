@@ -26,6 +26,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "revoke" {
 		os.Exit(runRevoke(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "approve" {
+		os.Exit(runApprove(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "rollover" {
 		os.Exit(runRollover(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -105,6 +108,7 @@ func run(configPath string) error {
 		if err != nil {
 			return err
 		}
+		srv.Approval = approvalPolicy(cfg)
 	}
 
 	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
