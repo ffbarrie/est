@@ -96,6 +96,11 @@ type Store interface {
 	// ListRevocations returns every revocation record, for publishing a
 	// CRL. Order is unspecified.
 	ListRevocations(ctx context.Context) ([]RevokedCertificate, error)
+
+	// ListCertificates returns every stored certificate, e.g. to find
+	// which are still issued by a root being retired. Order is
+	// unspecified. A whole-store scan: not for request paths.
+	ListCertificates(ctx context.Context) ([]*x509.Certificate, error)
 }
 
 // RevokedCertificate pairs a revoked certificate's serial number with its

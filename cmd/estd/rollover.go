@@ -214,6 +214,9 @@ func nextGenerationName(cn string) string {
 // runRollover implements `estd rollover`: create the new root key and the
 // rollover certificates from the current CA, for ca_rollover.
 func runRollover(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "status" {
+		return runRolloverStatus(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("rollover", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "/etc/estd/config.json", "estd config file (ca_cert_file, ca_key_file)")

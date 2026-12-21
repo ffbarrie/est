@@ -81,6 +81,10 @@ func (f *fakeStore) ListRevocations(ctx context.Context) ([]store.RevokedCertifi
 	return nil, nil
 }
 
+func (f *fakeStore) ListCertificates(ctx context.Context) ([]*x509.Certificate, error) {
+	return nil, nil
+}
+
 // newTestServerWithBackends is newTestServer's counterpart for tests that
 // need to inject a fake CABackend/Store to exercise handler error paths.
 // Client certificates are still trusted via tc, independent of which

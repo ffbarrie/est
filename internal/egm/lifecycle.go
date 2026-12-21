@@ -38,8 +38,9 @@ var ErrNotEnrolled = errors.New("egm: machine has no operator certificate (run e
 // estd does not revoke the previous certificate on renewal; it stays valid
 // until it expires, but the machine no longer holds its key.
 //
-// Before renewing, the machine checks /cacerts for a root rollover and
-// adopts a new root its current anchors vouch for (UpdateOperatorTrust).
+// Before renewing, the machine checks /cacerts for a root rollover: it
+// adopts a new root its current anchors vouch for and drops a retired or
+// expired one (UpdateOperatorTrust).
 // That check never blocks renewal: if it fails, the error is reported in
 // Renewal.TrustUpdateErr and the renewal goes ahead.
 func (m *Machine) Reenroll(ctx context.Context, serverURL string) (*Renewal, error) {
@@ -51,7 +52,12 @@ func (m *Machine) Reenroll(ctx context.Context, serverURL string) (*Renewal, err
 		return nil, ErrNotEnrolled
 	}
 	res := &Renewal{}
-	res.AdoptedAnchors, res.TrustUpdateErr = m.UpdateOperatorTrust(ctx, serverURL)
+	up, err := m.UpdateOperatorTrust(ctx, serverURL)
+	if err != nil {
+		res.TrustUpdateErr = err
+	} else {
+		res.AdoptedAnchors, res.DroppedAnchors = up.Adopted, up.Dropped
+	}
 	if res.Old, res.Renewed, err = m.reenroll(ctx, serverURL); err != nil {
 		// res still says whether a new root was adopted.
 		return res, err
@@ -65,6 +71,8 @@ type Renewal struct {
 	Old, Renewed *x509.Certificate
 	// AdoptedAnchors are new operator roots adopted before renewing.
 	AdoptedAnchors []*x509.Certificate
+	// DroppedAnchors are roots no longer trusted (retired or expired).
+	DroppedAnchors []*x509.Certificate
 	// TrustUpdateErr is why the rollover check failed, if it did.
 	TrustUpdateErr error
 }
