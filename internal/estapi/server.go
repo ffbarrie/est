@@ -10,6 +10,7 @@ import (
 
 	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/devices"
+	"github.com/ffbarrie/est/internal/observe"
 	"github.com/ffbarrie/est/internal/store"
 )
 
@@ -67,6 +68,10 @@ type Server struct {
 	// gets the client a 503 with Retry-After instead of a hung request.
 	CATimeout time.Duration
 
+	// Observe, if set, traces every request: its steps and outcome go to
+	// this hub, for the web page and `estd watch` (see internal/observe).
+	Observe *observe.Hub
+
 	// deviceLocks serializes bootstrap enrollments per device (key:
 	// vendor + NUL + device serial). Zero value is ready to use.
 	deviceLocks sync.Map
@@ -87,5 +92,5 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /.well-known/est/simpleenroll", s.handleSimpleEnroll)
 	mux.HandleFunc("POST /.well-known/est/simplereenroll", s.handleSimpleReenroll)
 	mux.HandleFunc("GET /.well-known/est/csrattrs", s.handleCSRAttrs)
-	return mux
+	return s.traced(mux)
 }

@@ -5,12 +5,14 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/ffbarrie/est/internal/devices"
+	"github.com/ffbarrie/est/internal/observe"
 	"github.com/ffbarrie/est/internal/store"
 )
 
@@ -84,6 +86,7 @@ func (s *Server) holdForApproval(w http.ResponseWriter, r *http.Request, dev *de
 	}
 	// Don't queue what would be refused anyway.
 	if err := checkKeyPolicy(csr.PublicKey); err != nil {
+		trace(r).Step("key policy", observe.Fail, err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
@@ -102,6 +105,7 @@ func (s *Server) holdForApproval(w http.ResponseWriter, r *http.Request, dev *de
 	switch {
 	case req != nil && req.State == store.ApprovalApproved && now.Before(req.ApprovedUntil):
 		log.Info("simpleenroll: bootstrap approved by the operator", "approved_by", req.DecidedBy)
+		trace(r).Step("operator approval", observe.OK, "approved by "+req.DecidedBy, "key_sha256", keyFP)
 		return func() {
 			if err := s.Store.DeleteApprovalRequest(ctx, id); err != nil {
 				slog.Error("simpleenroll: consume approval", "id", id, "err", err)
@@ -110,6 +114,7 @@ func (s *Server) holdForApproval(w http.ResponseWriter, r *http.Request, dev *de
 
 	case req != nil && req.State == store.ApprovalDenied:
 		log.Warn("simpleenroll: bootstrap refused by the operator", "decided_by", req.DecidedBy)
+		trace(r).Step("operator approval", observe.Fail, "denied by "+req.DecidedBy, "key_sha256", keyFP)
 		http.Error(w, "the operator refused this enrollment request", http.StatusForbidden)
 		return nil, false
 
@@ -126,6 +131,7 @@ func (s *Server) holdForApproval(w http.ResponseWriter, r *http.Request, dev *de
 		}
 		if req == nil && pending >= maxPendingPerDevice {
 			log.Warn("simpleenroll: too many requests awaiting approval for this device", "pending", pending)
+			trace(r).Step("operator approval", observe.Fail, fmt.Sprintf("%d requests from this device already await approval", pending))
 			http.Error(w, "too many enrollment requests awaiting approval for this device", http.StatusTooManyRequests)
 			return nil, false
 		}
@@ -151,6 +157,9 @@ func (s *Server) holdForApproval(w http.ResponseWriter, r *http.Request, dev *de
 		log.Warn("simpleenroll: bootstrap held for operator approval (estd approve)", "subject", rec.Subject)
 	}
 
+	trace(r).Step("operator approval", observe.Hold,
+		fmt.Sprintf("waiting for the operator: estd approve -device %s/%s -key %s", dev.Vendor, dev.SerialNumber, keyFP[:16]),
+		"key_sha256", keyFP)
 	w.Header().Set("Retry-After", strconv.Itoa(int(s.Approval.retryAfter().Seconds())))
 	http.Error(w, "enrollment request awaiting operator approval", http.StatusAccepted)
 	return nil, false

@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>estd · live requests</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1b; --quiet: #6b6b66; --rule: #e4e3de;
+    --ok: #2e7d4f; --fail: #c0392b; --hold: #b7791f; --info: #6b6b66; --accent: #1f6fd1; --sel: #eef4fc;
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --quiet: #a3a29b; --rule: #33332f;
+            --ok: #5cbf86; --fail: #f07a6b; --hold: #e0b052; --info: #a3a29b; --accent: #6aa5f0; --sel: #22303f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--rule); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  #conn { font-size: 12px; color: var(--quiet); }
+  #conn.live::before { content: "● "; color: var(--ok); }
+  #conn.down::before { content: "● "; color: var(--fail); }
+  input[type=search] { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); min-width: 220px; }
+  button { padding: 5px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); cursor: pointer; }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #list { width: 380px; min-width: 260px; overflow-y: auto; border-right: 1px solid var(--rule); background: var(--panel); }
+  .row { padding: 8px 12px; border-bottom: 1px solid var(--rule); cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .row:hover { background: var(--sel); }
+  .row.sel { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+  .row .who { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .meta { color: var(--quiet); font-size: 12px; grid-column: 1 / -1; }
+  .badge { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; align-self: start; }
+  .ok { color: var(--ok); } .fail { color: var(--fail); } .hold { color: var(--hold); } .info { color: var(--info); }
+  #detail { flex: 1; overflow-y: auto; padding: 16px 24px; }
+  #detail h2 { font-size: 16px; margin: 0 0 4px; }
+  .sub { color: var(--quiet); margin-bottom: 16px; }
+  .ladder { display: grid; grid-template-columns: 120px 1fr; column-gap: 0; margin-bottom: 20px; max-width: 900px; }
+  .lane-head { font-weight: 600; padding-bottom: 6px; border-bottom: 1px solid var(--rule); }
+  .lane-head.srv { padding-left: 16px; }
+  .client-lane { border-right: 2px solid var(--rule); }
+  .msg { grid-column: 1 / -1; display: grid; grid-template-columns: 120px 1fr; align-items: center; padding: 6px 0; }
+  .arrow { height: 0; border-top: 2px solid var(--quiet); position: relative; margin: 0 8px; }
+  .arrow.right::after { content: ""; position: absolute; right: -2px; top: -6px; border: 5px solid transparent; border-left: 8px solid var(--quiet); }
+  .arrow.left::before { content: ""; position: absolute; left: -2px; top: -6px; border: 5px solid transparent; border-right: 8px solid var(--quiet); }
+  .msg-label { font-size: 12px; color: var(--quiet); padding: 0 16px; }
+  .step { grid-column: 2; display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; padding: 6px 16px; border-left: 2px solid var(--rule); margin-left: -2px; }
+  .step .icon { font-weight: 700; text-align: center; }
+  .step .name { font-weight: 600; }
+  .step .d { color: var(--quiet); grid-column: 2 / -1; white-space: pre-wrap; word-break: break-word; }
+  .step .t { color: var(--quiet); font-size: 12px; }
+  .spacer { grid-column: 1; border-right: 2px solid var(--rule); }
+  h3 { font-size: 14px; margin: 20px 0 8px; }
+  .certs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; max-width: 1100px; }
+  .card { border: 1px solid var(--rule); border-radius: 8px; padding: 10px 12px; background: var(--panel); }
+  .card .role { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--quiet); }
+  .card .subj { font-weight: 600; margin: 2px 0 6px; word-break: break-word; }
+  .card dl { display: grid; grid-template-columns: 82px 1fr; gap: 2px 8px; margin: 0; font-size: 12px; }
+  .card dt { color: var(--quiet); } .card dd { margin: 0; word-break: break-all; }
+  pre { font-size: 11px; overflow-x: auto; background: var(--bg); padding: 8px; border-radius: 6px; }
+  #log { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .logline { padding: 3px 0; border-bottom: 1px solid var(--rule); white-space: pre-wrap; word-break: break-word; }
+  .lvl-WARN { color: var(--hold); } .lvl-ERROR { color: var(--fail); }
+  .empty { color: var(--quiet); padding: 24px; }
+  table.kv { font-size: 12px; border-collapse: collapse; } table.kv td { padding: 1px 8px 1px 0; vertical-align: top; } table.kv td:first-child { color: var(--quiet); }
+</style>
+</head>
+<body>
+<header>
+  <h1>estd · live requests</h1>
+  <span id="conn">connecting</span>
+  <input type="search" id="filter" placeholder="Filter: device, subject, endpoint, status">
+  <button id="tab-req" class="on">Requests</button>
+  <button id="tab-log">Server log</button>
+  <button id="pause">Pause</button>
+  <button id="clear">Clear</button>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="detail"><div class="empty">Waiting for requests. Each EST request shows up here as it happens.</div></div>
+</main>
+<script>
+(() => {
+  // Everything shown comes from events, some of it from clients (a CSR's
+  // subject, an error text): build the page with text nodes only.
+  const el = (tag, attrs, ...kids) => {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k === 'class') n.className = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v);
+    }
+    for (const k of kids) if (k !== null && k !== undefined) n.append(k instanceof Node ? k : String(k));
+    return n;
+  };
+  const icon = { ok: '✓', fail: '✗', hold: '⏸', info: '•' };
+  const reqs = new Map();   // id -> {id, start, steps:[], end, request}
+  const order = [];         // request ids, newest first
+  const logs = [];
+  let selected = null, view = 'requests', paused = false, lastSeq = 0;
+  const pending = [];
+
+  const conn = document.getElementById('conn'), list = document.getElementById('list'), detail = document.getElementById('detail');
+  const filter = document.getElementById('filter');
+
+  function time(t) { const d = new Date(t); return d.toLocaleTimeString([], {hour12: false}) + '.' + String(d.getMilliseconds()).padStart(3, '0'); }
+  function who(r) {
+    const c = r.request && r.request.certs && r.request.certs[0];
+    const dev = r.steps.map(s => s.fields && s.fields.device).find(Boolean);
+    if (dev) return dev;
+    if (c) return c.subject || '(no subject)';
+    return r.request ? (r.request.remote || '') : '';
+  }
+  function statusOf(r) { return r.end ? r.end.outcome : 'info'; }
+
+  function apply(e) {
+    lastSeq = Math.max(lastSeq, e.seq);
+    if (e.type === 'log') { logs.push(e); if (logs.length > 5000) logs.shift(); return; }
+    let r = reqs.get(e.request);
+    if (!r) { r = {id: e.request, steps: []}; reqs.set(e.request, r); order.unshift(e.request); if (order.length > 2000) reqs.delete(order.pop()); }
+    if (e.type === 'request') r.request = e;
+    else if (e.type === 'step') r.steps.push(e);
+    else if (e.type === 'response') r.end = e;
+  }
+
+  function matches(r) {
+    const q = filter.value.trim().toLowerCase();
+    if (!q) return true;
+    const hay = [who(r), r.request && r.request.endpoint, r.end && r.end.status, r.end && r.end.detail,
+      ...(r.request && r.request.certs || []).map(c => c.subject), ...r.steps.map(s => s.detail)].join(' ').toLowerCase();
+    return hay.includes(q);
+  }
+
+  function renderList() {
+    list.replaceChildren();
+    if (view === 'log') return;
+    let n = 0;
+    for (const id of order) {
+      const r = reqs.get(id);
+      if (!r || !matches(r)) continue;
+      const st = statusOf(r);
+      list.append(el('div', {class: 'row' + (id === selected ? ' sel' : ''), onclick: () => { selected = id; render(); }},
+        el('span', {class: 'who'}, who(r)),
+        el('span', {class: 'badge ' + st}, r.end ? r.end.status : '…'),
+        el('span', {class: 'meta'}, `#${id} · ${r.request ? r.request.endpoint : ''} · ${r.request ? time(r.request.time) : ''}` +
+          (r.end ? ` · ${r.end.duration_ms.toFixed(1)} ms` : ''))));
+      if (++n >= 500) break;
+    }
+    if (!n) list.append(el('div', {class: 'empty'}, 'No requests yet.'));
+  }
+
+  function certCard(c) {
+    const rows = [['serial', c.serial], ['issuer', c.issuer], ['key', c.key],
+      ['valid', c.not_before ? `${c.not_before.slice(0, 10)} to ${c.not_after.slice(0, 10)}` : ''],
+      ['usage', c.eku && c.eku.join(', ')], ['CA', c.is_ca ? 'yes' : ''], ['SHA-256', c.sha256]].filter(x => x[1]);
+    return el('div', {class: 'card'},
+      el('div', {class: 'role'}, c.role),
+      el('div', {class: 'subj'}, c.subject || '(empty subject)'),
+      el('dl', {}, ...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])),
+      c.pem ? el('details', {}, el('summary', {}, 'PEM'), el('pre', {}, c.pem)) : null);
+  }
+
+  function renderDetail() {
+    if (view === 'log') {
+      const q = filter.value.trim().toLowerCase();
+      const box = el('div', {id: 'log'});
+      for (let i = logs.length - 1; i >= 0; i--) {
+        const e = logs[i];
+        const kv = Object.entries(e.fields || {}).map(([k, v]) => `${k}=${v}`).join(' ');
+        const line = `${time(e.time)} ${e.level} ${e.detail}${kv ? '  ' + kv : ''}`;
+        if (q && !line.toLowerCase().includes(q)) continue;
+        box.append(el('div', {class: 'logline lvl-' + e.level}, line));
+      }
+      detail.replaceChildren(el('h2', {}, 'Server log'), el('div', {class: 'sub'}, 'estd\'s own log lines: vendor list and CRL reloads, warnings, errors.'),
+        box.children.length ? box : el('div', {class: 'empty'}, 'No log lines yet.'));
+      return;
+    }
+    const r = reqs.get(selected);
+    if (!r) { detail.replaceChildren(el('div', {class: 'empty'}, order.length ? 'Pick a request on the left.' : 'Waiting for requests. Each EST request shows up here as it happens.')); return; }
+    const q = r.request || {};
+    const ladder = el('div', {class: 'ladder'},
+      el('div', {class: 'lane-head'}, 'Client'), el('div', {class: 'lane-head srv'}, 'estd'),
+      el('div', {class: 'msg'}, el('div', {class: 'arrow right'}), el('div', {class: 'msg-label'}, `${q.detail || ''}  from ${q.remote || '?'}`)));
+    for (const s of r.steps) {
+      const fields = Object.entries(s.fields || {});
+      ladder.append(el('div', {class: 'spacer'}), el('div', {class: 'step'},
+        el('span', {class: 'icon ' + s.outcome}, icon[s.outcome] || '•'),
+        el('span', {class: 'name'}, s.step),
+        el('span', {class: 't'}, time(s.time)),
+        s.detail ? el('span', {class: 'd'}, s.detail) : null,
+        fields.length ? el('span', {class: 'd'}, el('table', {class: 'kv'}, ...fields.map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, v))))) : null));
+    }
+    if (r.end) {
+      const extra = Object.entries(r.end.fields || {}).map(([k, v]) => `${k}: ${v}`).join(', ');
+      ladder.append(el('div', {class: 'msg'}, el('div', {class: 'arrow left'}),
+        el('div', {class: 'msg-label'}, el('span', {class: r.end.outcome}, `${r.end.status}`), ` ${r.end.detail || ''}${extra ? '  (' + extra + ')' : ''}  · ${r.end.duration_ms.toFixed(1)} ms`)));
+    } else {
+      ladder.append(el('div', {class: 'msg'}, el('div', {}), el('div', {class: 'msg-label'}, 'in progress…')));
+    }
+    const certs = [...(q.certs || []), ...r.steps.flatMap(s => s.certs || [])];
+    detail.replaceChildren(
+      el('h2', {}, `#${r.id} ${q.endpoint || ''} · ${who(r)}`),
+      el('div', {class: 'sub'}, q.time ? new Date(q.time).toString() : ''),
+      ladder,
+      certs.length ? el('h3', {}, 'Certificates') : null,
+      certs.length ? el('div', {class: 'certs'}, ...certs.map(certCard)) : null);
+  }
+
+  function render() { renderList(); renderDetail(); }
+  let scheduled = false;
+  function schedule() { if (!scheduled) { scheduled = true; requestAnimationFrame(() => { scheduled = false; render(); }); } }
+
+  function connect() {
+    const es = new EventSource('events' + (lastSeq ? `?since=${lastSeq}` : ''));
+    es.onopen = () => { conn.textContent = 'live'; conn.className = 'live'; };
+    es.onerror = () => { conn.textContent = 'reconnecting'; conn.className = 'down'; };
+    es.addEventListener('reset', () => {
+      // estd restarted: its numbering starts again, and so does this page.
+      reqs.clear(); order.length = 0; logs.length = 0; selected = null; lastSeq = 0; schedule();
+    });
+    es.onmessage = (m) => {
+      const e = JSON.parse(m.data);
+      if (e.seq <= lastSeq) return;
+      if (paused) { pending.push(e); return; }
+      apply(e);
+      if (selected === null && e.type === 'request') selected = e.request;
+      schedule();
+    };
+  }
+
+  document.getElementById('tab-req').onclick = (ev) => { view = 'requests'; ev.target.classList.add('on'); document.getElementById('tab-log').classList.remove('on'); render(); };
+  document.getElementById('tab-log').onclick = (ev) => { view = 'log'; ev.target.classList.add('on'); document.getElementById('tab-req').classList.remove('on'); render(); };
+  document.getElementById('pause').onclick = (ev) => {
+    paused = !paused; ev.target.textContent = paused ? 'Resume' : 'Pause'; ev.target.classList.toggle('on', paused);
+    if (!paused) { pending.splice(0).forEach(apply); render(); }
+  };
+  document.getElementById('clear').onclick = () => { reqs.clear(); order.length = 0; logs.length = 0; selected = null; render(); };
+  filter.oninput = schedule;
+  connect();
+})();
+</script>
+</body>
+</html>

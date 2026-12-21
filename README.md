@@ -60,6 +60,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
 - **Factory certificate revocation:** a vendor ships a CRL file (`crl_file`) for its factory certificates; estd
   refuses a bootstrap whose factory certificate (or issuing CA) it revokes, and keeps working with the last CRL until a
   new one arrives. See [Factory certificate revocation](#factory-certificate-revocation-crl_file).
+- **Watching requests live:** an optional local web page and `estd watch` in a terminal show every EST request as
+  the series of checks estd made, with each outcome and the certificates involved. See
+  [Watching estd](#watching-estd-observe-and-estd-watch).
 - **Operator approval** (RFC 7030 §4.2.3): per vendor, re-bootstraps or all bootstraps can wait (`202` +
   `Retry-After`) until an operator approves that device *and key* with `estd approve`, so a cloned factory identity
   can't silently replace the real machine. See [Operator approval](#operator-approval-estd-approve).
@@ -143,6 +146,7 @@ field reference below.
 | `store_dir` | yes | Directory where issued certificates and CSRs are persisted |
 | `cert_validity` | yes | Validity duration given to every issued certificate, e.g. `"8760h"` |
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
+| `observe` | no | The observation page and live event stream: `{listen?, buffer?}` (default `"127.0.0.1:8090"`, 5000 events) — see [Watching estd](#watching-estd-observe-and-estd-watch) |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?, ocsp_signature_algorithm?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
 | `operator_id` | if any vendor sets `require_signed_metadata` | This operator's name as vendors put it in the signed device lists they ship (`vendorca ship -operator`), e.g. `"dev-casino"`; 1–64 letters, digits, `.`, `_`, `-` — see [Signed vendor metadata](#signed-vendor-metadata) |
@@ -241,6 +245,45 @@ backend a timed-out `openssl ca` is killed.
 
 `value_hex` fields throughout `csr_attrs` are raw, hex-encoded DER bytes — the server has no notion of what's inside
 an extension's value; it just places the bytes you give it.
+
+## Watching estd: `observe` and `estd watch`
+
+estd can show each EST request as it happens, as the series of checks it made, so you can see why a machine was
+enrolled, held or refused without reading code or logs:
+
+```json
+"observe": {"listen": "127.0.0.1:8090"}
+```
+
+- **A web page** at `http://127.0.0.1:8090/`: requests on the left (device, endpoint, status, time), and for the one
+  you pick a ladder from client to estd: each step with ✓ passed, ✗ refused here, ⏸ waiting or • information, its
+  reason, and the answer sent back. Below it, every certificate involved, decoded: the client's chain, the request, the
+  issued certificate, with PEM. A second tab shows estd's own log (vendor list and CRL reloads, warnings). It updates
+  live, can be filtered and paused.
+- **`estd watch`** prints the same stream in a terminal, one line per step, and resumes by itself if estd restarts:
+
+  ```text
+  13:07:14.385 #6 → simpleenroll from 127.0.0.1:35070  client SERIALNUMBER=AG-999999,CN=Phoenix 27,O=Acme Gaming
+  13:07:14.385 #6   • certificate request: SERIALNUMBER=AG-999999,CN=ACM_999999,OU=G2S_egm
+  13:07:14.385 #6   ✓ trust anchor: a factory certificate of vendor acme  (vendor=acme)
+  13:07:14.385 #6   ✓ factory CRL: not revoked by the vendor
+  13:07:14.385 #6   ✗ vendor list: not on the vendor's list of machines shipped here  (device=acme/AG-999999)
+  13:07:14.385 #6 ← 403 device is not registered with this operator  0.4 ms
+  ```
+
+  `estd watch [-url http://127.0.0.1:8090] [-history] [-json] [-log=false]`: `-history` starts with the events estd
+  still keeps, `-json` prints one event per line for scripts.
+
+The steps a request can show: `client certificate`, `certificate request`, `trust anchor` (a vendor's factory
+certificate or an operational one), `factory CRL`, `vendor list`, `identity`, `earlier certificates` (first bootstrap
+or re-bootstrap), `operator approval` (with the `estd approve` command to run), `key policy`, `issue`, `revoke
+earlier`; for renewals `issued here` and `revocation`; for `/cacerts`, `CA certificates`.
+
+Events are kept in memory only (the last `buffer`, default 5000) and forgotten on restart; the page catches up
+from them when it opens or reconnects. They carry certificates and requests, never private keys. The listener is
+plain HTTP with **no authentication yet**, so it defaults to this machine only. In a container, have it listen on all
+of the container's interfaces (`"listen": "0.0.0.0:8090"`, as the dev configs do) and publish the port to the host's
+localhost only: `docker run -p 127.0.0.1:8090:8090 …`.
 
 ## Vendor bootstrap (factory certificates)
 
@@ -955,7 +998,7 @@ with two machines (see [Vendor bootstrap](#vendor-bootstrap-factory-certificates
 
 ```bash
 scripts/gen-dev-certs.sh ./.devcerts
-docker run --rm -p 8443:8443 -p 8080:8080 \
+docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \
   -v "$(pwd)/.devcerts:/etc/estd:ro" \
   -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
   ghcr.io/ffbarrie/est:develop
@@ -963,6 +1006,8 @@ docker run --rm -p 8443:8443 -p 8080:8080 \
 # from another terminal:
 curl --cacert ./.devcerts/server.crt https://localhost:8443/.well-known/est/cacerts
 curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # revocation list
+docker exec estd /usr/local/bin/estd watch                                     # every request, live
+# or open http://localhost:8090/ (published to this machine only)
 ```
 
 ## Future work

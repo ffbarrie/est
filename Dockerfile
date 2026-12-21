@@ -23,6 +23,6 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 # unnecessary tooling" posture already applied to the Go code itself.
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/estd /usr/local/bin/estd
-EXPOSE 8443 8080
+EXPOSE 8443 8080 8090
 ENTRYPOINT ["/usr/local/bin/estd"]
 CMD ["-config", "/etc/estd/config.json"]

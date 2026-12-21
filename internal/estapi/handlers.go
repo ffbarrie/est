@@ -15,6 +15,7 @@ import (
 
 	"github.com/ffbarrie/est/internal/ca"
 	"github.com/ffbarrie/est/internal/devices"
+	"github.com/ffbarrie/est/internal/observe"
 	"github.com/ffbarrie/est/internal/pkcs7"
 	"github.com/ffbarrie/est/internal/store"
 )
@@ -32,6 +33,15 @@ func (s *Server) handleCACerts(w http.ResponseWriter, r *http.Request) {
 	// During a root rollover: the new root and both link certificates
 	// after the current CA (RFC 7030 §4.1.3).
 	certs = append(certs[:len(certs):len(certs)], s.RolloverCerts...)
+	detail := fmt.Sprintf("%d certificate(s)", len(certs))
+	if len(s.RolloverCerts) > 0 {
+		detail += fmt.Sprintf(", %d of them for the root rollover", len(s.RolloverCerts))
+	}
+	cs := make([]observe.Cert, 0, len(certs))
+	for _, c := range certs {
+		cs = append(cs, observe.SummarizeCert("ca", c))
+	}
+	trace(r).StepCert("CA certificates", observe.OK, detail, cs...)
 
 	der, err := pkcs7.EncodeCertsOnly(certs)
 	if err != nil {
@@ -54,24 +64,18 @@ func (s *Server) handleCACerts(w http.ResponseWriter, r *http.Request) {
 //     only (identitiesMatch), exactly as /simplereenroll allows. A client
 //     certificate is never a licence to enroll arbitrary other identities.
 func (s *Server) handleSimpleEnroll(w http.ResponseWriter, r *http.Request) {
-	peer, err := peerCertificate(r)
-	if err != nil {
-		http.Error(w, "client certificate required", http.StatusUnauthorized)
+	peer, csr, ok := s.authenticate(w, r)
+	if !ok {
 		return
 	}
-
-	csr, err := decodeCSRBody(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
 	vendorID, isVendor, err := s.Vendors.vendorFor(r)
 	if err != nil {
 		slog.Warn("simpleenroll: rejected", "reason", err, "peer", peer.Subject.String())
+		trace(r).Step("trust anchor", observe.Fail, err.Error())
 		http.Error(w, "client certificate trust is ambiguous", http.StatusForbidden)
 		return
 	}
+	traceAnchor(r, vendorID, isVendor)
 	if isVendor {
 		s.bootstrapEnroll(w, r, vendorID, peer, csr)
 		return
@@ -85,24 +89,19 @@ func (s *Server) handleSimpleEnroll(w http.ResponseWriter, r *http.Request) {
 // certificate can't be used here: re-enrollment renews an operational
 // certificate, and initial enrollment goes through /simpleenroll.
 func (s *Server) handleSimpleReenroll(w http.ResponseWriter, r *http.Request) {
-	peer, err := peerCertificate(r)
-	if err != nil {
-		http.Error(w, "client certificate required", http.StatusUnauthorized)
+	peer, csr, ok := s.authenticate(w, r)
+	if !ok {
 		return
 	}
-
-	csr, err := decodeCSRBody(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
 	vendorID, isVendor, err := s.Vendors.vendorFor(r)
 	if err != nil {
+		trace(r).Step("trust anchor", observe.Fail, err.Error())
 		http.Error(w, "client certificate trust is ambiguous", http.StatusForbidden)
 		return
 	}
+	traceAnchor(r, vendorID, isVendor)
 	if isVendor {
+		trace(r).Step("renewal", observe.Fail, "a factory certificate can't renew; it may only bootstrap with /simpleenroll")
 		slog.Warn("simplereenroll: factory certificate rejected", "vendor", vendorID, "serial", peer.Subject.SerialNumber)
 		http.Error(w, "re-enrollment requires an operator-issued certificate; use /simpleenroll for initial enrollment", http.StatusForbidden)
 		return
@@ -122,6 +121,14 @@ func (s *Server) operationalEnroll(w http.ResponseWriter, r *http.Request, endpo
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	switch {
+	case issuedMeta == nil:
+		trace(r).Step("issued here", observe.Info, "the client certificate wasn't issued by this estd (trusted through client_ca_files)")
+	case issuedMeta.DeviceSerial != "":
+		trace(r).Step("issued here", observe.Info, "issued by this estd to a device", "device", issuedMeta.Vendor+"/"+issuedMeta.DeviceSerial)
+	default:
+		trace(r).Step("issued here", observe.Info, "issued by this estd")
+	}
 	if issuedMeta != nil {
 		rev, err := s.Store.Revocation(r.Context(), peer.SerialNumber)
 		if err != nil {
@@ -132,23 +139,29 @@ func (s *Server) operationalEnroll(w http.ResponseWriter, r *http.Request, endpo
 		if rev != nil {
 			slog.Warn(endpoint+": revoked certificate rejected", "cert_serial", peer.SerialNumber.Text(16),
 				"reason", rev.Reason, "device_serial", issuedMeta.DeviceSerial)
+			trace(r).Step("revocation", observe.Fail, "the client certificate was revoked: "+rev.Reason)
 			http.Error(w, "client certificate has been revoked", http.StatusForbidden)
 			return
 		}
+		trace(r).Step("revocation", observe.OK, "not revoked")
 	}
 
 	if !identitiesMatch(peer, csr) {
+		trace(r).Step("identity", observe.Fail, "the request's subject or SANs differ from the client certificate's")
 		http.Error(w, "CSR identity does not match authenticated client certificate", http.StatusForbidden)
 		return
 	}
+	trace(r).Step("identity", observe.OK, "same subject and SANs as the client certificate")
 
 	meta := requestMetadata(r, peer)
 	if issuedMeta != nil && issuedMeta.DeviceSerial != "" {
 		dev, status, msg := s.checkStillRegistered(r, endpoint, issuedMeta, csr)
 		if dev == nil {
+			trace(r).Step("vendor list", observe.Fail, msg, "device", issuedMeta.Vendor+"/"+issuedMeta.DeviceSerial)
 			http.Error(w, msg, status)
 			return
 		}
+		trace(r).Step("vendor list", observe.OK, "still registered, with the same identity", "device", dev.Vendor+"/"+dev.SerialNumber)
 		meta.Vendor = dev.Vendor
 		meta.DeviceSerial = dev.SerialNumber
 		meta.DeviceModel = dev.Model
@@ -258,6 +271,13 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 		}
 	}
 
+	if len(prior) == 0 {
+		trace(r).Step("earlier certificates", observe.Info, "none: a first bootstrap")
+	} else {
+		trace(r).Step("earlier certificates", observe.Info, fmt.Sprintf(
+			"%d on record: a re-bootstrap (after a RAM clear, or a clone); %d will be revoked once the new one is issued", len(prior), len(toRevoke)))
+	}
+
 	// The vendor's approval policy: a held request gets 202 (or 403 if the
 	// operator denied it) and goes no further.
 	consumeApproval, ok := s.holdForApproval(w, r, dev, csr, len(prior) > 0)
@@ -294,9 +314,13 @@ func (s *Server) bootstrapEnroll(w http.ResponseWriter, r *http.Request, vendorI
 			ReasonCode: store.ReasonSuperseded, SupersededBy: cert.SerialNumber.Text(16)}
 		if err := s.Store.Revoke(r.Context(), serial, rev); err != nil {
 			slog.Error("simpleenroll: revoke superseded certificate", "cert_serial", serial.Text(16), "err", err)
+			trace(r).Step("revoke earlier", observe.Fail, err.Error())
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
+	}
+	if len(toRevoke) > 0 {
+		trace(r).Step("revoke earlier", observe.OK, fmt.Sprintf("%d certificate(s) revoked as superseded", len(toRevoke)))
 	}
 
 	// Tell a CA that keeps its own revocation state (ca.Revoker). Every
@@ -372,25 +396,37 @@ func (s *Server) authorizeBootstrap(r *http.Request, vendorID string, peer *x509
 	}
 	serial := peer.Subject.SerialNumber
 	if serial == "" {
+		trace(r).Step("factory certificate", observe.Fail, "no subject serialNumber")
 		return nil, http.StatusForbidden, "factory certificate has no subject serialNumber"
 	}
 	if status, msg := s.checkFactoryRevocation(r, vendorID, serial); status != 0 {
 		return nil, status, msg
 	}
+	device := vendorID + "/" + serial
 	dev, err := s.Devices.Lookup(r.Context(), vendorID, serial)
 	if errors.Is(err, devices.ErrUnknownDevice) {
+		trace(r).Step("vendor list", observe.Fail, "not on the vendor's list of machines shipped here", "device", device)
 		return nil, http.StatusForbidden, "device is not registered with this operator"
 	}
 	if err != nil {
 		slog.Error("simpleenroll: device registry error", "vendor", vendorID, "err", err)
+		trace(r).Step("vendor list", observe.Fail, err.Error(), "device", device)
 		return nil, http.StatusInternalServerError, "internal error"
 	}
+	kv := []string{"device", device}
+	if dev.Model != "" {
+		kv = append(kv, "model", dev.Model)
+	}
+	trace(r).Step("vendor list", observe.OK, "on the vendor's list of machines shipped here", kv...)
 	if csr.Subject.SerialNumber != serial {
+		trace(r).Step("identity", observe.Fail, "the request's serialNumber "+csr.Subject.SerialNumber+" isn't the factory certificate's")
 		return nil, http.StatusForbidden, "CSR subject serialNumber must match the factory certificate"
 	}
 	if err := checkBootstrapSubject(csr, dev); err != nil {
+		trace(r).Step("identity", observe.Fail, err.Error())
 		return nil, http.StatusForbidden, err.Error()
 	}
+	trace(r).Step("identity", observe.OK, "the registered identity: "+csr.Subject.String())
 	return dev, 0, ""
 }
 
@@ -409,6 +445,7 @@ func requestMetadata(r *http.Request, peer *x509.Certificate) store.Metadata {
 // and returns false.
 func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509.CertificateRequest, meta store.Metadata) (*x509.Certificate, bool) {
 	if err := checkKeyPolicy(csr.PublicKey); err != nil {
+		trace(r).Step("key policy", observe.Fail, err.Error())
 		http.Error(w, "CSR key: "+err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
@@ -416,6 +453,7 @@ func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509
 	defer cancel()
 	cert, err := s.CA.IssueCertificate(ctx, csr)
 	if err != nil {
+		trace(r).Step("issue", observe.Fail, err.Error())
 		if errors.Is(err, ca.ErrInvalidCSRSignature) {
 			http.Error(w, "CSR signature does not verify", http.StatusBadRequest)
 			return nil, false
@@ -440,9 +478,11 @@ func (s *Server) issueAndStore(w http.ResponseWriter, r *http.Request, csr *x509
 	}
 	if err := s.Store.PutCertificate(r.Context(), cert.SerialNumber, cert.Raw, meta); err != nil {
 		slog.Error("persist certificate", "err", err)
+		trace(r).Step("issue", observe.Fail, "storing the certificate: "+err.Error())
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return nil, false
 	}
+	trace(r).StepCert("issue", observe.OK, "issued and stored", observe.SummarizeCert("issued", cert))
 	return cert, true
 }
 

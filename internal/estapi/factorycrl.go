@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/ffbarrie/est/internal/devices"
+	"github.com/ffbarrie/est/internal/observe"
 )
 
 // checkFactoryRevocation refuses a bootstrap whose factory chain the
@@ -20,9 +21,15 @@ func (s *Server) checkFactoryRevocation(r *http.Request, vendorID, serial string
 	rev, err := chk.CheckFactoryChains(r.Context(), vendorID, r.TLS.VerifiedChains)
 	if err != nil {
 		slog.Error("simpleenroll: factory CRL check failed", "vendor", vendorID, "err", err)
+		trace(r).Step("factory CRL", observe.Fail, err.Error())
 		return http.StatusInternalServerError, "internal error"
 	}
 	if rev == nil {
+		if chk.HasFactoryCRL(vendorID) {
+			trace(r).Step("factory CRL", observe.OK, "not revoked by the vendor")
+		} else {
+			trace(r).Step("factory CRL", observe.Info, "this vendor ships no CRL file (crl_file): not checked")
+		}
 		return 0, ""
 	}
 	attrs := []any{"vendor", vendorID, "device_serial", serial, "revoked", rev.Certificate.Subject.String(),
@@ -37,6 +44,7 @@ func (s *Server) checkFactoryRevocation(r *http.Request, vendorID, serial string
 		}
 	}
 	slog.Warn("simpleenroll: factory certificate revoked by the vendor", attrs...)
+	trace(r).Step("factory CRL", observe.Fail, rev.Error())
 	what := "factory certificate"
 	if rev.Certificate.IsCA {
 		what = "factory certificate's issuing CA"

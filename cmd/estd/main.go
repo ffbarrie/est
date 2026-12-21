@@ -19,6 +19,7 @@ import (
 	"github.com/ffbarrie/est/internal/config"
 	"github.com/ffbarrie/est/internal/csrattrs"
 	"github.com/ffbarrie/est/internal/estapi"
+	"github.com/ffbarrie/est/internal/observe"
 	"github.com/ffbarrie/est/internal/store"
 )
 
@@ -28,6 +29,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "approve" {
 		os.Exit(runApprove(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "watch" {
+		os.Exit(runWatch(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "rollover" {
 		os.Exit(runRollover(os.Args[2:], os.Stdout, os.Stderr))
@@ -54,6 +58,13 @@ func run(configPath string) error {
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
+	}
+
+	// Observation first, so the start-up log (vendor lists, CRLs) is in it.
+	var hub *observe.Hub
+	if cfg.Observe != nil {
+		hub = observe.NewHub(cfg.Observe.Buffer)
+		slog.SetDefault(slog.New(observe.LogHandler(newStdHandler(os.Stderr, slog.LevelInfo), hub)))
 	}
 
 	cas, err := newCASetup(cfg)
@@ -111,7 +122,19 @@ func run(configPath string) error {
 		srv.Approval = approvalPolicy(cfg)
 	}
 
+	srv.Observe = hub
 	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
+
+	// Optional plain-HTTP observation listener: the web page and the live
+	// event stream. No write timeout: the stream stays open.
+	var obsServer *http.Server
+	if hub != nil {
+		obsServer = &http.Server{
+			Addr:              cfg.Observe.ObserveListen(),
+			Handler:           observe.Handler(hub),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses
 	// (local and openssl backends; enforced by cfg.Validate).
@@ -137,7 +160,7 @@ func run(configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		slog.Info("estd listening", "addr", cfg.ListenAddr)
 		errCh <- httpServer.ListenAndServeTLS("", "")
@@ -146,6 +169,12 @@ func run(configPath string) error {
 		go func() {
 			slog.Info("revocation (CRL/OCSP) listening", "addr", revServer.Addr, "base_url", cfg.Revocation.BaseURL)
 			errCh <- revServer.ListenAndServe()
+		}()
+	}
+	if obsServer != nil {
+		go func() {
+			slog.Info("observation page and event stream listening", "url", "http://"+obsServer.Addr+"/")
+			errCh <- obsServer.ListenAndServe()
 		}()
 	}
 
@@ -160,6 +189,10 @@ func run(configPath string) error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if obsServer != nil {
+		// Its event streams never go idle, so Shutdown would wait them out.
+		_ = obsServer.Close()
+	}
 	for _, s := range []*http.Server{httpServer, revServer} {
 		if s == nil {
 			continue

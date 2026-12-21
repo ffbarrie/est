@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -103,6 +104,11 @@ type Config struct {
 	// "openssl" backends.
 	Revocation *RevocationConfig `json:"revocation,omitempty"`
 
+	// Observe turns on the observation listener: a web page and a live
+	// event stream of every EST request's steps and estd's log (see
+	// internal/observe; `estd watch` reads the stream). Optional.
+	Observe *ObserveConfig `json:"observe,omitempty"`
+
 	// CARollover adds root key rollover certificates (RFC 7030 §4.1.3) to
 	// /cacerts, so machines can learn the new root before issuance moves
 	// to it. Optional; "local" and "openssl" backends. `estd rollover`
@@ -191,6 +197,30 @@ func (r *RevocationConfig) OCSPHash() crypto.Hash {
 		return crypto.SHA1
 	}
 	return crypto.SHA256
+}
+
+// DefaultObserveListen is the observation listener's default address:
+// this machine only. In a container, listen on all of the container's
+// interfaces instead ("0.0.0.0:8090") and publish the port to the host's
+// localhost only (docker run -p 127.0.0.1:8090:8090).
+const DefaultObserveListen = "127.0.0.1:8090"
+
+// ObserveConfig configures the observation listener (plain HTTP, no
+// authentication yet: keep it on a trusted interface).
+type ObserveConfig struct {
+	// Listen is the address, default DefaultObserveListen.
+	Listen string `json:"listen,omitempty"`
+	// Buffer is how many recent events estd keeps for a page that opens
+	// or reconnects; default 5000.
+	Buffer int `json:"buffer,omitempty"`
+}
+
+// ObserveListen is the observation listener's address.
+func (o *ObserveConfig) ObserveListen() string {
+	if o.Listen == "" {
+		return DefaultObserveListen
+	}
+	return o.Listen
 }
 
 // ApprovalConfig tunes operator approval of bootstrap enrollments.
@@ -495,6 +525,17 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if o := c.Observe; o != nil {
+		if o.Buffer < 0 {
+			return errors.New("config: observe.buffer must not be negative")
+		}
+		if _, _, err := net.SplitHostPort(o.ObserveListen()); err != nil {
+			return fmt.Errorf("config: observe.listen %q: %w", o.Listen, err)
+		}
+		if o.ObserveListen() == c.ListenAddr || (c.Revocation != nil && o.ObserveListen() == c.Revocation.ListenAddr) {
+			return fmt.Errorf("config: observe.listen %q is already used by another listener", o.ObserveListen())
+		}
+	}
 	if r := c.Revocation; r != nil {
 		if c.CABackend != "local" && c.CABackend != "openssl" {
 			return fmt.Errorf("config: revocation publishing is supported with ca_backend \"local\" and \"openssl\", not %q", c.CABackend)
