@@ -180,3 +180,44 @@ func TestMetadataSigner(t *testing.T) {
 		t.Errorf("no -dir: %d", code)
 	}
 }
+
+func TestRevokeAndCRL(t *testing.T) {
+	dir := t.TempDir()
+	pki := filepath.Join(dir, "pki")
+	crl := filepath.Join(dir, "acme-crl.pem")
+	var stdout, stderr bytes.Buffer
+	run1 := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := run(args, &stdout, &stderr)
+		return code, stdout.String() + stderr.String()
+	}
+	if code, out := run1("init", "-dir", pki, "-vendor", "Acme Gaming"); code != 0 {
+		t.Fatal(out)
+	}
+	if code, out := run1("issue", "-dir", pki, "-serial", "AG-1", "-out", filepath.Join(dir, "m1")); code != 0 {
+		t.Fatal(out)
+	}
+	if code, out := run1("crl", "-dir", pki, "-out", crl); code != 0 || !strings.Contains(out, "CRL number 1, 0 revoked") {
+		t.Errorf("crl: %d %s", code, out)
+	}
+	if code, out := run1("revoke", "-dir", pki, "-serial", "AG-1"); code != 0 || !strings.Contains(out, "keyCompromise") || !strings.Contains(out, "vendorca crl") {
+		t.Errorf("revoke: %d %s", code, out)
+	}
+	if code, out := run1("revoke", "-dir", pki, "-serial", "AG-1"); code != 1 || !strings.Contains(out, "already revoked") {
+		t.Errorf("revoke again: %d %s", code, out)
+	}
+	if code, out := run1("crl", "-dir", pki, "-out", crl, "-validity", "48h"); code != 0 || !strings.Contains(out, "CRL number 2, 1 revoked") {
+		t.Errorf("crl after revoke: %d %s", code, out)
+	}
+	for _, args := range [][]string{
+		{"revoke", "-dir", pki},
+		{"revoke", "-dir", pki, "-serial", "AG-1", "-reason", "whim"},
+		{"crl", "-dir", pki},
+		{"crl", "-dir", pki, "-out", crl, "-validity", "-1h"},
+	} {
+		if code, _ := run1(args...); code != 2 {
+			t.Errorf("%v: %d, want 2", args, code)
+		}
+	}
+}

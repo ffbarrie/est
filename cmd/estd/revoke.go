@@ -185,6 +185,11 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, files, err := metadataSources(cfg, nil)
 		var reg *devices.FileRegistry
 		if err == nil {
+			// Only the metadata matters here, not the vendors' CRLs.
+			for id, src := range files {
+				src.CRLPath = ""
+				files[id] = src
+			}
 			reg, err = devices.NewFileRegistry(files)
 		}
 		if err != nil {
@@ -192,7 +197,8 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		} else {
 			if _, err := reg.Lookup(ctx, vendorID, deviceSerial); err == nil {
 				fmt.Fprintf(stdout, "WARNING: %s is still in vendor %q's device metadata, so it can bootstrap again with its factory\n"+
-					"certificate. To decommission it, also have it removed from that metadata (vendorca unship).\n", deviceSerial, vendorID)
+					"certificate (unless the vendor's CRL revokes that). To decommission it, also have it removed from that\n"+
+					"metadata (vendorca unship).\n", deviceSerial, vendorID)
 			} else if !errors.Is(err, devices.ErrUnknownDevice) {
 				fmt.Fprintf(stderr, "estd revoke: note: couldn't check vendor metadata: %v\n", err)
 			}

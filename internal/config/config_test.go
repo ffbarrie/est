@@ -709,3 +709,15 @@ func TestValidate_SignedMetadata(t *testing.T) {
 		t.Errorf("operator_id without required signatures: %v", err)
 	}
 }
+
+func TestValidate_CRLFile(t *testing.T) {
+	c, f := validLocalConfig(t)
+	c.Vendors = []VendorConfig{{ID: "acme", TrustAnchorFiles: []string{f}, DeviceMetadataFile: f, CRLFile: f}}
+	if err := c.Validate(); err != nil {
+		t.Errorf("crl_file present: %v", err)
+	}
+	c.Vendors[0].CRLFile = filepath.Join(t.TempDir(), "missing-crl.pem")
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "missing-crl.pem") {
+		t.Errorf("missing crl_file: %v", err)
+	}
+}

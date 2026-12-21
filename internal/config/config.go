@@ -250,6 +250,13 @@ type VendorConfig struct {
 	// one accepted. A signed file is verified even without this.
 	RequireSignedMetadata bool `json:"require_signed_metadata,omitempty"`
 
+	// CRLFile, if set, is the vendor's factory CRL file (a PEM bundle of
+	// CRLs and the issuing CA certificates), verified against
+	// trust_anchor_files and reloaded when it changes. A bootstrap whose
+	// factory chain it revokes is refused. Optional: without it, or while
+	// it doesn't change, bootstraps work as before.
+	CRLFile string `json:"crl_file,omitempty"`
+
 	// TrustAnchorFiles are PEM bundles of the CA certificate(s) that issue
 	// this vendor's factory certificates. Trust in them is scoped: a
 	// certificate chaining to one may only be used for initial
@@ -587,6 +594,9 @@ func (c *Config) Validate() error {
 		}
 		files = append(files, v.TrustAnchorFiles...)
 		files = append(files, v.DeviceMetadataFile)
+		if v.CRLFile != "" {
+			files = append(files, v.CRLFile)
+		}
 	}
 
 	for _, f := range files {

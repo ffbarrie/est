@@ -39,7 +39,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status]
-cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer) — not part of estd
+cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer, revoke, crl) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
 internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
@@ -48,7 +48,7 @@ internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see 
 internal/pkcs7/         degenerate PKCS#7 SignedData encode/decode (cryptobyte)
 internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
-internal/devices/       Registry interface + FileRegistry (vendor device metadata, plain or signed JWS)
+internal/devices/       Registry interface + FileRegistry (vendor device metadata, plain or signed JWS; factory CRLs)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
@@ -300,6 +300,19 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   tools (`estd revoke`) pass no SequenceStore. The vendor's signer is ECDSA P-256 under the root (`vendorca init`
   creates it, `metadata-signer -renew` replaces it), and `ship`/`unship` sign with `max(ledger, file) + 1` per operator
   (`<pki>/metadata-sequences.json`), refusing to write into another operator's signed file.
+- **Factory certificate revocation** (`internal/devices/crl.go`, `crl_registry.go`; `internal/estapi/factorycrl.go`;
+  `internal/vendorpki/crl.go`). A vendor's optional `crl_file` is a PEM bundle of CRLs plus issuing CA certificates;
+  `ParseFactoryCRLs` (pure, fuzzed as `FuzzParseFactoryCRLs` with the fixed PKI in `internal/devices/testdata/crl`,
+  property: only CRLs the vendor's CAs signed are accepted — compared by `RawTBSRevocationList`, since ECDSA signatures
+  differ between fuzz workers) verifies every CRL at load against the anchors or a bundled CA that chains to them at
+  `now` (name match + signature + cRLSign), requiring a CRL number (≤ 2^64-1), no delta/IDP, `thisUpdate` not in the
+  future, one CRL per issuer (`issuerKey` = subject + SPKI). The registry records each issuer's CRL number in the
+  `SequenceStore` under `crl/<vendor>/<issuer key>` (same never-lower, same-number-same-digest rule as metadata) and
+  keeps the previous CRLs on any refused reload. estd **only refuses bootstraps** (`checkFactoryRevocation`, before the
+  metadata lookup, over every verified chain, via the optional `devices.FactoryRevocationChecker`): it never revokes
+  operational certificates itself (decided with the user), only logs how many the device has and the `estd revoke`
+  hint; renewal is unaffected. A CRL past `nextUpdate` is still used and logged (status changes only when the vendor
+  ships a new CRL). `estd revoke` doesn't load CRLs.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

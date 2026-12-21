@@ -374,6 +374,9 @@ func (s *Server) authorizeBootstrap(r *http.Request, vendorID string, peer *x509
 	if serial == "" {
 		return nil, http.StatusForbidden, "factory certificate has no subject serialNumber"
 	}
+	if status, msg := s.checkFactoryRevocation(r, vendorID, serial); status != 0 {
+		return nil, status, msg
+	}
 	dev, err := s.Devices.Lookup(r.Context(), vendorID, serial)
 	if errors.Is(err, devices.ErrUnknownDevice) {
 		return nil, http.StatusForbidden, "device is not registered with this operator"

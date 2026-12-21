@@ -69,6 +69,14 @@ func TestLoadVendors(t *testing.T) {
 		t.Fatalf("loadVendors: va=%v reg=%v err=%v", va, reg, err)
 	}
 
+	// crl_file reaches the registry: a bad CRL file is refused.
+	withCRL := *cfg
+	withCRL.Vendors = []config.VendorConfig{cfg.Vendors[0]}
+	withCRL.Vendors[0].CRLFile = metadata // not a CRL file
+	if _, _, err := loadVendors(&withCRL, nil); err == nil || !strings.Contains(err.Error(), "CRL") {
+		t.Errorf("crl_file with a non-CRL: %v", err)
+	}
+
 	// require_signed_metadata reaches the registry: this plain file is refused.
 	signed := *cfg
 	signed.OperatorID = "dev-casino"

@@ -64,8 +64,14 @@ type Source struct {
 	Operator string
 	// Sequences remembers the highest sequence accepted per vendor, so an
 	// older signed list put back in place is refused, also across
-	// restarts. Nil: not checked (read-only tools).
+	// restarts; and, for CRLPath, the highest CRL number per issuer. Nil:
+	// not checked (read-only tools).
 	Sequences SequenceStore
+
+	// CRLPath, if set, is the vendor's factory CRL file (see
+	// ParseFactoryCRLs), verified against Anchors and reloaded when it
+	// changes.
+	CRLPath string
 }
 
 // SequenceStore persists, per vendor, the sequence and payload digest of
@@ -87,6 +93,12 @@ type vendorFile struct {
 	manufacturerID string
 	src            Source
 	sequence       uint64 // of the loaded signed file; 0 if plain
+
+	crlMu      sync.Mutex
+	crls       *FactoryCRLs // nil until loaded, or with no CRLPath
+	crlLoaded  bool
+	crlModTime time.Time
+	crlSize    int64
 
 	mu      sync.Mutex
 	modTime time.Time
@@ -119,11 +131,17 @@ func NewFileRegistry(sources map[string]Source) (*FileRegistry, error) {
 		default:
 			return nil, fmt.Errorf("devices: vendor %q: unknown identity profile %q", vendorID, src.Profile)
 		}
+		if src.CRLPath != "" && len(src.Anchors) == 0 {
+			return nil, fmt.Errorf("devices: vendor %q: a CRL file needs the vendor's trust anchors to verify it", vendorID)
+		}
 		if src.RequireSigned && len(src.Anchors) == 0 {
 			return nil, fmt.Errorf("devices: vendor %q: signed metadata required but no trust anchors given", vendorID)
 		}
 		vf := &vendorFile{vendorID: vendorID, path: src.Path, profile: src.Profile, manufacturerID: src.ManufacturerID, src: src}
 		if _, err := vf.reloadIfChanged(); err != nil {
+			return nil, err
+		}
+		if _, err := vf.reloadCRLsIfChanged(); err != nil {
 			return nil, err
 		}
 		r.vendors[vendorID] = vf

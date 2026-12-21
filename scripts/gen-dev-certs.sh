@@ -57,12 +57,13 @@ rm -f "$OUT_DIR/client.csr"
 #   machines/AG-000123/factory/     a machine shipped to this operator
 #   machines/AG-999999/factory/     a genuine Acme machine NOT shipped here
 #   vendors/acme-root.crt           the vendor root, as delivered to the operator
-#   vendors/acme-devices.json       Acme's device metadata for this operator
+#   vendors/acme-devices.json       Acme's device metadata for this operator (signed)
+#   vendors/acme-crl.pem            Acme's CRL file for its factory certificates
 # and a second manufacturer of generic devices ("Kiosk Co", cmd/device),
 # whose devices aren't slot machines: estd's "generic" identity profile,
 # CN = the device's serial:
 #   vendor-pki/kiosk/, devices/K-000001/factory/,
-#   vendors/kiosk-root.crt, vendors/kiosk-devices.json
+#   vendors/kiosk-root.crt, vendors/kiosk-devices.json, vendors/kiosk-crl.pem
 # Each machine generates its own key and CSR; the factory CA signs it with a
 # strict serial check; the machine installs the chain. Requires Go.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -107,6 +108,12 @@ chmod 0644 "$OUT_DIR/vendors/kiosk-root.crt"
 "$VENDORCA" ship -dir "$OUT_DIR/vendor-pki/kiosk" -operator dev-casino -out "$OUT_DIR/vendors/kiosk-devices.json" \
   -serial K-000001 -model "Cashier Kiosk" >/dev/null
 
+# Each vendor also ships a CRL file for its factory certificates (nothing
+# revoked yet; vendorca revoke + vendorca crl to change that).
+"$VENDORCA" crl -dir "$OUT_DIR/vendor-pki/acme" -out "$OUT_DIR/vendors/acme-crl.pem" >/dev/null
+"$VENDORCA" crl -dir "$OUT_DIR/vendor-pki/kiosk" -out "$OUT_DIR/vendors/kiosk-crl.pem" >/dev/null
+chmod 0644 "$OUT_DIR/vendors/acme-crl.pem" "$OUT_DIR/vendors/kiosk-crl.pem"
+
 # Both vendors sign the lists they ship to "dev-casino" (vendorca init
 # creates the signer), and estd insists on it.
 VENDORS_JSON='"operator_id": "dev-casino",
@@ -118,14 +125,16 @@ VENDORS_JSON='"operator_id": "dev-casino",
       "gsa_manufacturer_id": "ACM",
       "require_signed_metadata": true,
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
-      "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+      "device_metadata_file": "/etc/estd/vendors/acme-devices.json",
+      "crl_file": "/etc/estd/vendors/acme-crl.pem"
     },
     {
       "id": "kiosk",
       "name": "Kiosk Co",
       "require_signed_metadata": true,
       "trust_anchor_files": ["/etc/estd/vendors/kiosk-root.crt"],
-      "device_metadata_file": "/etc/estd/vendors/kiosk-devices.json"
+      "device_metadata_file": "/etc/estd/vendors/kiosk-devices.json",
+      "crl_file": "/etc/estd/vendors/kiosk-crl.pem"
     }
   ]'
 
