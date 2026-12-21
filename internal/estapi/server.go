@@ -72,6 +72,11 @@ type Server struct {
 	// this hub, for the web page and `estd watch` (see internal/observe).
 	Observe *observe.Hub
 
+	// Faults, if set, may answer, delay or drop a request before the EST
+	// handlers see it: forced failures for testing clients. Only the
+	// development build of estd sets it (internal/faults).
+	Faults FaultInjector
+
 	// deviceLocks serializes bootstrap enrollments per device (key:
 	// vendor + NUL + device serial). Zero value is ready to use.
 	deviceLocks sync.Map
@@ -92,5 +97,5 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /.well-known/est/simpleenroll", s.handleSimpleEnroll)
 	mux.HandleFunc("POST /.well-known/est/simplereenroll", s.handleSimpleReenroll)
 	mux.HandleFunc("GET /.well-known/est/csrattrs", s.handleCSRAttrs)
-	return s.traced(mux)
+	return s.traced(s.faulted(mux))
 }

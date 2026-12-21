@@ -30,6 +30,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "approve" {
 		os.Exit(runApprove(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "fail" {
+		os.Exit(runFail(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "watch" {
 		os.Exit(runWatch(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -123,18 +126,22 @@ func run(configPath string) error {
 	}
 
 	srv.Observe = hub
-	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
-
 	// Optional plain-HTTP observation listener: the web page and the live
 	// event stream. No write timeout: the stream stays open.
 	var obsServer *http.Server
+	var obsMux *http.ServeMux
 	if hub != nil {
+		obsMux = http.NewServeMux()
+		obsMux.Handle("/", observe.Handler(hub))
 		obsServer = &http.Server{
 			Addr:              cfg.Observe.ObserveListen(),
-			Handler:           observe.Handler(hub),
+			Handler:           obsMux,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 	}
+	// The development build's extras (forced failures); nothing otherwise.
+	setupDev(srv, obsMux)
+	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses
 	// (local and openssl backends; enforced by cfg.Validate).
