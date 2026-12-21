@@ -38,12 +38,13 @@ jobs:
       - name: Test
         run: go test ./... -race
 
-      # The development build (forced failures) is estd with -tags estddev.
+      # The development build (forced failures, device reset) is estd with
+      # -tags estddev.
       - name: Vet, build and test the development build
         run: |
           go vet -tags estddev ./...
           go build -tags estddev ./cmd/estd
-          go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi
+          go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi ./internal/devreset ./internal/store ./internal/ca/openssl
 
   # A short fuzzing pass over the parsers that take attacker-controlled
   # input (issue #6). The seed corpora already run as ordinary tests in

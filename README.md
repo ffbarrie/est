@@ -296,7 +296,7 @@ docker build --build-arg BUILD_TAGS=estddev -t estd:dev .
 ```
 
 It logs `DEVELOPMENT BUILD of estd … Never run this build in production.` at startup. Rules are managed on the
-observation listener (so `observe` must be configured): from the **Forced failures** tab of the web page, which only
+observation listener (so `observe` must be configured): from the **Development** tab of the web page, which only
 appears on a development build, or with `estd fail`:
 
 ```sh
@@ -323,6 +323,24 @@ unless told otherwise, and against a production estd it says that estd isn't a d
 
 Clients may retry a GET by themselves after a dropped connection (Go's HTTP client does, for `/cacerts`), so a `drop`
 rule on `cacerts` with `-times 1` may go unnoticed: use `-times 2` or leave it until removed.
+
+## Resetting a device (development build only)
+
+To run a machine's first bootstrap again without the re-bootstrap path (which revokes its earlier certificates), the
+development build can forget a device: everything estd keeps for it — its CSRs, certificates, revocation records,
+approval requests and device index — and, with the openssl backend, the CA's own records of those certificates (their
+`index.txt` lines and `new_certs_dir` copies). The CRL drops them at once. The device stays on the vendor's list, so
+after a RAM clear it bootstraps as if new. It works with the `local` and `openssl` backends only.
+
+```sh
+estd reset list                               # the devices estd has records of
+estd reset -device AG-000123                  # shows what would be removed, changes nothing
+estd reset -device AG-000123 -yes             # removes it (-vendor acme if the serial is known for several vendors)
+egm ram-clear -dir machines/AG-000123 -yes    # then commission and enroll the machine again
+```
+
+The **Development** tab of the page lists the same devices with a **Reset** button, which shows what will go and asks
+first. This can't be undone, and estd's log records each reset.
 
 ## Vendor bootstrap (factory certificates)
 
