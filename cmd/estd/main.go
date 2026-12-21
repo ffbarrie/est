@@ -33,6 +33,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fail" {
 		os.Exit(runFail(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "reset" {
+		os.Exit(runReset(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "watch" {
 		os.Exit(runWatch(os.Args[2:], os.Stdout, os.Stderr))
 	}

@@ -38,8 +38,8 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch, fail
-cmd/estd/dev_on.go      development build only (-tags estddev): forced failures; dev_off.go is the production no-op
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch, fail, reset
+cmd/estd/dev_on.go      development build only (-tags estddev): forced failures, device reset; dev_off.go is the production no-op
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer, revoke, crl) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
@@ -53,6 +53,7 @@ internal/devices/       Registry interface + FileRegistry (vendor device metadat
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/observe/       request traces + log tee into an in-memory event hub; web page and SSE stream (estd watch reads it)
 internal/faults/        forced-failure rules and their /dev/faults API (only linked into the development build)
+internal/devreset/      device reset and its /dev/devices, /dev/reset API (development build only: every file is tagged estddev)
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (signed operator metadata files)
@@ -337,6 +338,15 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   a cross-origin `Origin`, so a web page can't change the rules. `drop` and `drop_after` end the trace with status 0
   (a failure) and abort with `http.ErrAbortHandler`. `estd fail` is in both builds and says so when the server has
   no `/dev/faults`. CI vets and tests the development build too.
+- **Device reset** (`internal/devreset`, `internal/store/forget.go`, `internal/ca/openssl/forget.go`, `cmd/estd/reset.go`).
+  Development build only, and every file of it carries `//go:build estddev` (tests too), so production has none of the
+  deleting code. A reset (one device; decided with the user) removes the CA backend's records first
+  (`devreset.CARecords`: openssl edits `index.txt` and `new_certs_dir` itself, under `runCA`'s mutex and flock, since
+  `openssl ca` can't delete; after a rollover both CAs), then estd's (`FileStore.ForgetDevice`: CSRs, certificates,
+  metadata, revocations, approvals, the device index last), so a failure leaves estd's records and the reset can be
+  repeated; then `Server.OnRevoke` refreshes the CRL. The local CA keeps no records of its own; any other backend
+  (EJBCA) is refused. Vendor metadata and metadata sequences are untouched. Same API rules as forced failures (JSON,
+  same origin); `estd reset` without `-yes` is a dry run, and the page asks first.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

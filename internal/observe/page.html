@@ -69,6 +69,8 @@
   form.rule label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--quiet); }
   form.rule input, form.rule select { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
   form.rule .actions { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
+  h2.next { margin-top: 32px; }
+  .devrow { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--rule); max-width: 900px; }
   .rulerow { display: grid; grid-template-columns: 50px 1fr auto; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--rule); max-width: 900px; }
   .err { color: var(--fail); }
   table.kv { font-size: 12px; border-collapse: collapse; } table.kv td { padding: 1px 8px 1px 0; vertical-align: top; } table.kv td:first-child { color: var(--quiet); }
@@ -81,7 +83,7 @@
   <input type="search" id="filter" placeholder="Filter: device, subject, endpoint, status">
   <button id="tab-req" class="on">Requests</button>
   <button id="tab-log">Server log</button>
-  <button id="tab-dev" hidden>Forced failures</button>
+  <button id="tab-dev" hidden>Development</button>
   <span id="devbadge" class="devbadge" hidden>DEVELOPMENT BUILD</span>
   <button id="pause">Pause</button>
   <button id="clear">Clear</button>
@@ -171,13 +173,44 @@
 
   // Forced failures (development build only): rules from dev/faults.
   let devRules = [], devError = '';
-  async function devCall(method, path, body) {
+  async function devFetch(method, url, body) {
     const opts = {method, headers: {}};
     if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
-    const resp = await fetch('dev/faults' + path, opts);
+    const resp = await fetch(url, opts);
     const text = await resp.text();
     if (!resp.ok) throw new Error(text.trim() || resp.statusText);
     return text ? JSON.parse(text) : null;
+  }
+  const devCall = (method, path, body) => devFetch(method, 'dev/faults' + path, body);
+
+  // Device reset (development build only): dev/devices and dev/reset.
+  let devDevices = [], devUnsupported = '', resetNote = '', devicesBox = null;
+  async function devicesRefresh() {
+    try { const d = await devFetch('GET', 'dev/devices'); devDevices = d.devices || []; devUnsupported = d.unsupported || ''; }
+    catch (e) { resetNote = e.message; }
+    drawDevices();
+  }
+  async function resetDevice(d) {
+    try {
+      const plan = await devFetch('POST', 'dev/reset', {vendor: d.vendor, device: d.device, dry_run: true});
+      const lines = plan.certificates.map(c => `  certificate ${c.serial} ${c.subject}${c.revoked ? ' (revoked)' : ''}`);
+      if (plan.approvals.length) lines.push(`  ${plan.approvals.length} approval request(s)`);
+      if (!confirm(`Remove everything estd and its CA keep for ${d.vendor}/${d.device}?\n\n${lines.join('\n')}\n\nIt can then bootstrap as if new. This can't be undone.`)) return;
+      const rep = await devFetch('POST', 'dev/reset', {vendor: d.vendor, device: d.device});
+      resetNote = `Reset ${rep.vendor}/${rep.device}: removed ${rep.certificates.length} certificate(s) and ${rep.approvals.length} approval request(s)` +
+        (rep.ca_keeps_records ? `, and ${rep.ca_records} record(s) in the CA's database.` : '.');
+    } catch (e) { resetNote = e.message; }
+    devicesRefresh();
+  }
+  function drawDevices() {
+    if (!devicesBox || view !== 'dev') return;
+    const rows = devDevices.map(d => el('div', {class: 'devrow'},
+      el('span', {}, `${d.vendor}/${d.device} · ${d.certificates} certificate(s)${d.revoked ? ', ' + d.revoked + ' revoked' : ''}${d.approvals ? ' · ' + d.approvals + ' approval request(s)' : ''}`),
+      el('button', devUnsupported ? {disabled: 'disabled'} : {onclick: () => resetDevice(d)}, 'Reset')));
+    devicesBox.replaceChildren(
+      ...(devUnsupported ? [el('div', {class: 'err'}, devUnsupported)] : []),
+      ...(resetNote ? [el('div', {class: 'sub'}, resetNote)] : []),
+      ...(rows.length ? rows : [el('div', {class: 'empty'}, 'estd has no records of any device.')]));
   }
   let rulesBox = null, devMsg = null;
   async function devRefresh() {
@@ -239,11 +272,16 @@
       el('div', {class: 'actions'}, el('button', {type: 'submit'}, 'Add rule'),
         el('button', {type: 'button', onclick: async () => { try { await devCall('DELETE', ''); devError = ''; } catch (e) { devError = e.message; } devRefresh(); }}, 'Remove all'), msg));
     rulesBox = el('div', {});
+    devicesBox = el('div', {});
     detail.replaceChildren(el('h2', {}, 'Forced failures'),
       el('div', {class: 'sub'}, 'Development build only. Matching requests are answered as told instead of handled; each shows as a "forced failure" step. Rules are kept in memory until removed or estd restarts.'),
-      form, rulesBox);
+      form, rulesBox,
+      el('h2', {class: 'next'}, 'Reset a device'),
+      el('div', {class: 'sub'}, 'Removes everything estd and its CA (local or openssl) keep for the device: certificates, revocations, approval requests. It stays on the vendor\'s list, so it can bootstrap again as if new.'),
+      devicesBox);
     show();
     drawRules();
+    drawDevices();
   }
 
   function renderDetail() {
@@ -311,6 +349,7 @@
       if (paused) { pending.push(e); return; }
       apply(e);
       if (e.type === 'step' && e.step === 'forced failure' && view === 'dev') devRefresh();
+      if (e.type === 'response' && view === 'dev') devicesRefresh();
       if (selected === null && e.type === 'request') selected = e.request;
       schedule();
     };
@@ -320,7 +359,7 @@
   const pick = (name, v) => () => {
     view = v;
     for (const t of tabs) document.getElementById('tab-' + t).classList.toggle('on', t === name);
-    if (v === 'dev') { renderDev(); devRefresh(); } else { rulesBox = null; render(); }
+    if (v === 'dev') { renderDev(); devRefresh(); devicesRefresh(); } else { rulesBox = devicesBox = null; render(); }
   };
   document.getElementById('tab-req').onclick = pick('req', 'requests');
   document.getElementById('tab-log').onclick = pick('log', 'log');
