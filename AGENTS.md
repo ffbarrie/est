@@ -40,7 +40,8 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, rollover [status]
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
-cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, cacerts-update, enroll, reenroll, ram-clear, status) — not part of estd
+cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
+cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
 internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
 internal/ca/openssl/    CABackend impl that shells out to `openssl ca` (see below)
 internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see below)
@@ -52,7 +53,10 @@ internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
-internal/egm/           simulated slot machine: SecureElement, factory/ + operator/ storage, EST client side
+internal/estclient/     simulated EST client (Device): SecureElement, factory/ + operator/ storage, commissioning,
+                        enrollment, renewal, rollover, RAM clear; identity via Profile (GenericProfile)
+internal/estclient/cli/ the shared command line (factory-csr ... status) for cmd/egm and cmd/device
+internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm, refuses GSA-role EST servers
 ```
 
 ## Conventions and constraints (don't relitigate these without asking)
@@ -195,11 +199,17 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   metadata files), never their code. One in-process `crypto/x509` implementation is
   enough — the vendor side deliberately does *not* get pluggable backends. Factory
   identities and PKIs are never overwritten.
-- **`internal/egm` (the slot machine) is a third, independent party.** It must not import
-  `internal/vendorpki` or estd's packages; it only exchanges files with them (its tests use
-  an inline CA for that reason). Only the `vendorca issue` CLI shortcut composes `egm` and
-  `vendorpki`, to simulate the whole line. The factory key lives behind
-  `egm.SecureElement` (sign + public key only, never the private key) so a TPM can replace
+- **The device (`internal/estclient`, with `internal/egm`) is a third, independent party.**
+  One EST client serves every device; what differs is its `Profile` (the CN and OUs it
+  requests and accepts, and an optional check of estd's TLS certificate): `GenericProfile`
+  (CN = factory `common-name` or the serial, no OU; `cmd/device`) and `egm.Profile` (CN =
+  EGM ID, OU = G2S_egm, refuses GSA-role servers; `cmd/egm`). Don't fork the client for a new
+  kind of device: add a profile, and an `estclient/cli.Program` for its command line. Neither
+  package may import `internal/vendorpki` or estd's packages; they only exchange files with
+  them (tests use an inline CA for that reason). Only the `vendorca issue` CLI shortcut
+  composes them with `vendorpki`, to simulate the whole line (a slot machine with
+  `-egm-id`, a generic device without). The factory key lives behind
+  `estclient.SecureElement` (sign + public key only, never the private key) so a TPM can replace
   the file-backed simulation. Factory signing is strict: proof of possession, CSR subject
   `serialNumber` exactly equal to the line's serial, and each serial issued only once
   (`<pki>/issued/<serial>.crt`); only the serial and public key are taken from the CSR.
@@ -208,8 +218,8 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   `<pki>/egm-ids/` (folded, released if issuance fails), recorded in
   `issued/<serial>.egmid`, shipped as `egm_id`. `vendorpki` and `egm` keep their own copy
   of the EGM ID pattern (no shared code with estd).
-- **`egm` is an EST client with its own wire-format code.** It decodes certs-only PKCS#7
-  itself (`internal/egm/pkcs7.go`) rather than importing `internal/pkcs7`, and never uses an
+- **`estclient` is an EST client with its own wire-format code.** It decodes certs-only PKCS#7
+  itself (`internal/estclient/pkcs7.go`) rather than importing `internal/pkcs7`, and never uses an
   HTTP proxy from the environment. Commissioning (`egm cacerts`) is RFC 7030 §4.1.1
   bootstrap: a provisional, unauthenticated TLS fetch of `/cacerts`; the anchor is stored
   only after the fingerprint is confirmed **and** the server's TLS certificate verifies
@@ -219,9 +229,9 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   Bootstrap enrollment (`egm enroll`) authenticates the server with that anchor only
   (`VerifyConnection`, never system roots), presents the factory chain via
   `GetClientCertificate`, uses a separate operator key (`operator/ldevid.key`, behind
-  `SecureElement`, reused across failed attempts), requests `CN=<factory/egm-id>,
-  OU=G2S_egm, serialNumber`, and accepts the returned certificate only if it's for that key,
-  serial, EGM ID and exactly that OU and verifies to the anchor for client auth.
+  `SecureElement`, reused across failed attempts), requests its profile's identity plus
+  `serialNumber`, and accepts the returned certificate only if it's for that key, serial,
+  exactly that CN and set of OUs, and verifies to the anchor for client auth.
   Renewal (`egm reenroll`) authenticates with the current operator identity, copies its
   subject (`RawSubject`) and SANs into the CSR, and always rekeys: the new key waits in
   `operator/ldevid.key.new` (reused on retry) and replaces the live key and certificate
@@ -251,7 +261,7 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   unexpired, unrevoked, and for a device its newest via `CertificatesForDevice` — renewal
   doesn't revoke the superseded one) no longer verifies for client auth against
   `client_ca_files` (`Store.ListCertificates`; no override: revoke or wait). On the machine,
-  `egm.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
+  `estclient.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
   exact subject and key are certified by a link signed by an already trusted anchor, all valid now.
   `UpdateOperatorTrust` fetches `/cacerts` authenticated with the current anchors; `Reenroll` runs it
   first and never fails because of it. Anchors live in `operator/trust-anchor.pem` as a bundle, the
@@ -270,7 +280,7 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.
 - **Avoid third-party dependencies where the stdlib covers it.** There are two narrow
   exceptions, both packages of the Go-team module `golang.org/x/crypto` already in
-  `go.mod`: `cryptobyte` (used in `internal/pkcs7`, `internal/csrattrs` and `internal/egm`
+  `go.mod`: `cryptobyte` (used in `internal/pkcs7`, `internal/csrattrs` and `internal/estclient`
   to build/parse ASN.1 instead of hand-rolled `encoding/asn1.RawValue` tag/length
   arithmetic — what `crypto/x509` itself uses internally), and `ocsp` (used only in
   `internal/revocation`: OCSP request parsing and signed responses, which the stdlib

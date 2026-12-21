@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"context"
@@ -125,7 +125,7 @@ func TestCommissioning(t *testing.T) {
 		t.Errorf("fingerprint %q not in openssl format", fp)
 	}
 
-	m := Open(t.TempDir())
+	m := openTest(t.TempDir())
 	if a, err := m.OperatorTrustAnchor(); a != nil || err != nil {
 		t.Errorf("before install: %v, %v", a, err)
 	}
@@ -159,7 +159,7 @@ func TestCommissioning_Refusals(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fetch: %v", err)
 		}
-		m := Open(t.TempDir())
+		m := openTest(t.TempDir())
 		if err := m.InstallOperatorTrust(cc, Fingerprint(op.cert)); !errors.Is(err, ErrFingerprintMismatch) {
 			t.Errorf("err = %v, want ErrFingerprintMismatch", err)
 		}
@@ -177,7 +177,7 @@ func TestCommissioning_Refusals(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fetch: %v", err)
 		}
-		m := Open(t.TempDir())
+		m := openTest(t.TempDir())
 		if err := m.InstallOperatorTrust(cc, Fingerprint(op.cert)); !errors.Is(err, ErrServerNotTrusted) {
 			t.Errorf("err = %v, want ErrServerNotTrusted", err)
 		}
@@ -193,7 +193,7 @@ func TestCommissioning_Refusals(t *testing.T) {
 			t.Fatalf("fetch: %v", err)
 		}
 		cc.ServerHost = "other.casino.test"
-		if err := Open(t.TempDir()).InstallOperatorTrust(cc, Fingerprint(op.cert)); !errors.Is(err, ErrServerNotTrusted) {
+		if err := openTest(t.TempDir()).InstallOperatorTrust(cc, Fingerprint(op.cert)); !errors.Is(err, ErrServerNotTrusted) {
 			t.Errorf("err = %v, want ErrServerNotTrusted", err)
 		}
 	})

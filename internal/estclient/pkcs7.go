@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"crypto/x509"
@@ -14,8 +14,8 @@ import (
 // that EST uses for /cacerts and enrollment responses (RFC 7030 §4.1.3,
 // §4.2.3) and returns the certificates it carries.
 //
-// This is the machine's own decoder: estd has one too (internal/pkcs7),
-// but the machine is a separate party and shares only the wire format
+// This is the device's own decoder: estd has one too (internal/pkcs7),
+// but the device is a separate party and shares only the wire format
 // with the server, not its code.
 func decodeCertsOnly(der []byte) ([]*x509.Certificate, error) {
 	oidSignedData := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}

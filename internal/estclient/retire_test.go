@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"context"

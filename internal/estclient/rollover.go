@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"bytes"
@@ -16,26 +16,26 @@ import (
 	"time"
 )
 
-// Root CA key rollover, machine side (RFC 7030 §4.1.3).
+// Root CA key rollover, device side (RFC 7030 §4.1.3).
 //
 // When the operator replaces its root key, /cacerts serves the new root
 // (NewWithNew) and a link certificate (NewWithOld): the new root's subject
-// and key, signed by the old root's key. A machine that trusts the old root
+// and key, signed by the old root's key. A device that trusts the old root
 // can therefore check the new one cryptographically, with no technician:
 // it adopts a new root only if a link certificate, signed by a root it
 // already trusts, vouches for exactly that root's subject and key.
 //
-// Adopted roots are added to the machine's anchors, never substituted:
+// Adopted roots are added to the device's anchors, never substituted:
 // certificates issued under the old root stay valid until cutover.
 //
 // Once the operator retires the old root, /cacerts stops offering it, and
-// the machine stops trusting it (retiredAnchors): a root goes when the
+// the device stops trusting it (retiredAnchors): a root goes when the
 // authenticated /cacerts no longer offers it, or when it has expired —
-// but never the machine's last offered, valid root, and never the root
+// but never the device's last offered, valid root, and never the root
 // its own current certificate was issued by while that is valid.
 
 // findNewAnchors returns the self-signed CA certificates in certs that the
-// machine should add to anchors: each must be vouched for by a CA
+// device should add to anchors: each must be vouched for by a CA
 // certificate in certs that carries its exact subject and public key and
 // is signed by one of the anchors, and both must be valid at now. Roots
 // already trusted are skipped. The input is attacker-influenced (it comes
@@ -80,21 +80,21 @@ func vouchedFor(root *x509.Certificate, certs, anchors []*x509.Certificate, now 
 	return false
 }
 
-// retiredAnchors splits anchors into those the machine keeps and those it
+// retiredAnchors splits anchors into those the device keeps and those it
 // drops, given the CA certificates an authenticated /cacerts offered now.
 // An anchor is dropped if it isn't offered any more or has expired,
 // except:
-//   - the issuer of current (the machine's operator certificate) while
-//     both are valid: the machine still presents a chain through it;
+//   - the issuer of current (the device's operator certificate) while
+//     both are valid: the device still presents a chain through it;
 //   - if no offered, valid anchor would remain, nothing is dropped: the
 //     server answered, but trusting none of what it offers would leave
-//     the machine unable to authenticate it at all (it slept through the
+//     the device unable to authenticate it at all (it slept through the
 //     whole rollover, or /cacerts is misconfigured);
 //   - if the server's own certificate (serverChain: leaf first, as
 //     presented on this connection) would no longer verify against the
 //     anchors kept, nothing is dropped: the operator retired the old root
 //     but still serves a TLS certificate from it, and dropping it would
-//     lock the machine out of the server at its next connection.
+//     lock the device out of the server at its next connection.
 func retiredAnchors(anchors, offered []*x509.Certificate, current *x509.Certificate, serverChain []*x509.Certificate, now time.Time) (keep, drop []*x509.Certificate) {
 	isOffered := func(a *x509.Certificate) bool {
 		for _, o := range offered {
@@ -153,16 +153,16 @@ func sameKey(a, b crypto.PublicKey) bool {
 	return ok && k.Equal(b)
 }
 
-// OperatorTrustAnchors returns every operator root the machine trusts: the
+// OperatorTrustAnchors returns every operator root the device trusts: the
 // one confirmed at commissioning first (until it's retired), then any
-// adopted through a rollover. Nil if the machine isn't commissioned.
-func (m *Machine) OperatorTrustAnchors() ([]*x509.Certificate, error) {
+// adopted through a rollover. Nil if the device isn't commissioned.
+func (m *Device) OperatorTrustAnchors() ([]*x509.Certificate, error) {
 	data, err := os.ReadFile(filepath.Join(m.Dir, OperatorDir, OperatorTrustAnchorFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("egm: read operator trust anchors: %w", err)
+		return nil, fmt.Errorf("estclient: read operator trust anchors: %w", err)
 	}
 	return parseChain(data)
 }
@@ -171,19 +171,19 @@ func (m *Machine) OperatorTrustAnchors() ([]*x509.Certificate, error) {
 type TrustUpdate struct {
 	// Adopted are new operator roots, vouched for by a trusted one.
 	Adopted []*x509.Certificate
-	// Dropped are roots the machine no longer trusts: retired by the
+	// Dropped are roots the device no longer trusts: retired by the
 	// operator (no longer in /cacerts) or expired.
 	Dropped []*x509.Certificate
 }
 
 // UpdateOperatorTrust fetches /cacerts from the operator's EST server —
-// authenticated with the anchors the machine already has — and brings
+// authenticated with the anchors the device already has — and brings
 // those anchors up to date with a root rollover: it adopts a new root that
 // a trusted one vouches for (findNewAnchors), then drops roots the
 // operator has retired or that have expired (retiredAnchors). serverURL
 // defaults to the one recorded at commissioning. Nothing changes if
 // nothing is adopted or dropped.
-func (m *Machine) UpdateOperatorTrust(ctx context.Context, serverURL string) (*TrustUpdate, error) {
+func (m *Device) UpdateOperatorTrust(ctx context.Context, serverURL string) (*TrustUpdate, error) {
 	anchors, err := m.OperatorTrustAnchors()
 	if err != nil {
 		return nil, err
@@ -196,7 +196,7 @@ func (m *Machine) UpdateOperatorTrust(ctx context.Context, serverURL string) (*T
 			return nil, err
 		}
 		if serverURL == "" {
-			return nil, errors.New("egm: no EST server URL recorded at commissioning; pass one explicitly")
+			return nil, errors.New("estclient: no EST server URL recorded at commissioning; pass one explicitly")
 		}
 	}
 	current, err := m.OperatorCertificate()
@@ -249,7 +249,7 @@ func getCACertsFrom(ctx context.Context, client *http.Client, serverURL string) 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("egm: GET /cacerts: %w", err)
+		return nil, nil, fmt.Errorf("estclient: GET /cacerts: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.TLS != nil {
@@ -257,16 +257,16 @@ func getCACertsFrom(ctx context.Context, client *http.Client, serverURL string) 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, nil, fmt.Errorf("egm: read /cacerts response: %w", err)
+		return nil, nil, fmt.Errorf("estclient: read /cacerts response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("egm: GET /cacerts: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, nil, fmt.Errorf("estclient: GET /cacerts: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/pkcs7-mime") {
-		return nil, nil, fmt.Errorf("egm: /cacerts Content-Type %q, want application/pkcs7-mime", ct)
+		return nil, nil, fmt.Errorf("estclient: /cacerts Content-Type %q, want application/pkcs7-mime", ct)
 	}
 	if certs, err = parseCertsOnlyBody(body); err != nil {
-		return nil, nil, fmt.Errorf("egm: /cacerts: %w", err)
+		return nil, nil, fmt.Errorf("estclient: /cacerts: %w", err)
 	}
 	return certs, serverChain, nil
 }

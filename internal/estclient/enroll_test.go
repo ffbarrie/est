@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"bytes"
@@ -226,11 +226,11 @@ func (f *fakeEST) cutover(t *testing.T, next testCA, withNWO bool) {
 
 // factoryMachine creates a machine with a factory identity from a
 // two-tier vendor PKI (root -> issuing -> machine).
-func factoryMachine(t *testing.T, vendorRoot testCA, serial string) *Machine {
+func factoryMachine(t *testing.T, vendorRoot testCA, serial string) *Device {
 	t.Helper()
 	issuing := newCA(t, &vendorRoot)
-	m := Open(filepath.Join(t.TempDir(), serial))
-	csrPEM, err := m.FactoryCSR(serial, "TST_"+serial)
+	m := openTest(filepath.Join(t.TempDir(), serial))
+	csrPEM, err := m.FactoryCSR(serial, map[string]string{testIDFile: "TST_" + serial})
 	if err != nil {
 		t.Fatalf("FactoryCSR: %v", err)
 	}
@@ -240,7 +240,7 @@ func factoryMachine(t *testing.T, vendorRoot testCA, serial string) *Machine {
 	return m
 }
 
-func commission(t *testing.T, m *Machine, est *fakeEST) {
+func commission(t *testing.T, m *Device, est *fakeEST) {
 	t.Helper()
 	cc, err := FetchCACertsProvisional(context.Background(), est.url)
 	if err != nil {
@@ -310,8 +310,8 @@ func TestBootstrapEnroll_Preconditions(t *testing.T) {
 		t.Errorf("uncommissioned err = %v, want ErrNotCommissioned", err)
 	}
 
-	bare := Open(t.TempDir())
-	if _, err := bare.FactoryCSR("AG-2", "TST_"+"AG-2"); err != nil {
+	bare := openTest(t.TempDir())
+	if _, err := bare.FactoryCSR("AG-2", map[string]string{testIDFile: "TST_" + "AG-2"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bare.BootstrapEnroll(context.Background(), est.url); !errors.Is(err, ErrNoFactoryIdentity) {
@@ -423,7 +423,7 @@ func TestESTServerWithGSARole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Open(t.TempDir()).InstallOperatorTrust(cc, Fingerprint(op.cert)); err == nil || !strings.Contains(err.Error(), "GSA role") {
+	if err := openTest(t.TempDir()).InstallOperatorTrust(cc, Fingerprint(op.cert)); err == nil || !strings.Contains(err.Error(), "GSA role") {
 		t.Fatalf("commissioning against a G2S host certificate: %v", err)
 	}
 
