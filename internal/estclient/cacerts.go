@@ -236,7 +236,7 @@ func (m *Device) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string) 
 	if confirmed == nil {
 		return fmt.Errorf("%w: served %s, confirmed %s", ErrFingerprintMismatch, strings.Join(offered, " and "), confirmedFingerprint)
 	}
-	anchors := append([]*x509.Certificate{confirmed}, findNewAnchors(cc.Certs, []*x509.Certificate{confirmed}, time.Now())...)
+	anchors := append([]*x509.Certificate{confirmed}, findNewAnchors(cc.Certs, []*x509.Certificate{confirmed}, m.now())...)
 	if len(cc.ServerChain) == 0 {
 		return errors.New("estclient: EST server presented no TLS certificate")
 	}
@@ -256,7 +256,8 @@ func (m *Device) InstallOperatorTrust(cc *CACerts, confirmedFingerprint string) 
 	// address against the certificate's IP SANs.
 	if _, err := cc.ServerChain[0].Verify(x509.VerifyOptions{
 		Roots: roots, Intermediates: inter, DNSName: cc.ServerHost,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		CurrentTime: m.now(),
 	}); err != nil {
 		return fmt.Errorf("%w: %v", ErrServerNotTrusted, err)
 	}

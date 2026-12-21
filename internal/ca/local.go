@@ -34,6 +34,10 @@ type LocalCA struct {
 	// minutes when zero.
 	NotBeforeSkew time.Duration
 
+	// Now, if set, is the CA's clock for the validity of the certificates
+	// it issues (the development build's fake clock). nil: time.Now.
+	Now func() time.Time
+
 	// CRLDistributionPoints and OCSPServers, when set, are published in
 	// every issued certificate (CRL Distribution Points and Authority
 	// Information Access) so relying parties know where to check
@@ -137,6 +141,9 @@ func (l *LocalCA) IssueCertificate(ctx context.Context, csr *x509.CertificateReq
 		skew = 5 * time.Minute
 	}
 	now := time.Now()
+	if l.Now != nil {
+		now = l.Now()
+	}
 
 	template := &x509.Certificate{
 		SerialNumber:          serial,

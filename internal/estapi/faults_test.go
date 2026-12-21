@@ -82,3 +82,15 @@ func TestFaults_SetAfterHandler(t *testing.T) {
 		t.Errorf("fault set after the handler was built: %d, want 418", status)
 	}
 }
+
+func TestServerNow(t *testing.T) {
+	s := &Server{}
+	if d := time.Since(s.Now()); d < 0 || d > time.Second {
+		t.Errorf("no Clock: %v from the real time", d)
+	}
+	fake := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.Clock = func() time.Time { return fake }
+	if !s.Now().Equal(fake) {
+		t.Errorf("Clock not used: %v", s.Now())
+	}
+}

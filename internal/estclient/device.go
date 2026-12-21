@@ -47,6 +47,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Files under <dir>/factory/.
@@ -114,6 +115,16 @@ var GenericProfile = Profile{
 type Device struct {
 	Dir     string
 	Profile Profile
+	// Now, if set, is the device's clock: every certificate check uses it
+	// (egm -clock, for trying expiry and clock skew). nil: time.Now.
+	Now func() time.Time
+}
+
+func (m *Device) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
 }
 
 // Open returns the generic device stored in dir (which need not exist
@@ -289,6 +300,7 @@ func (m *Device) InstallFactoryCert(chainPEM []byte, vendorRoot *x509.Certificat
 		}
 		if _, err := leaf.Verify(x509.VerifyOptions{
 			Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			CurrentTime: m.now(),
 		}); err != nil {
 			return fmt.Errorf("%w: does not verify to the vendor root: %v", ErrBadChain, err)
 		}

@@ -33,6 +33,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "fail" {
 		os.Exit(runFail(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "clock" {
+		os.Exit(runClock(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "reset" {
 		os.Exit(runReset(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -144,6 +147,9 @@ func run(configPath string) error {
 	}
 	// The development build's extras (forced failures); nothing otherwise.
 	setupDev(srv, obsMux)
+	// Client certificates are checked at the server's time (the real time,
+	// unless a development build's fake clock moves it).
+	tlsConfig.Time = srv.Now
 	httpServer := newESTServer(cfg.ListenAddr, srv.Handler(), tlsConfig)
 
 	// Optional plain-HTTP listener publishing the CRL and OCSP responses

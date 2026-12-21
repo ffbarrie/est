@@ -120,9 +120,39 @@ type opensslPaths struct{ database, newCerts string }
 // an openssl.cnf, expanding $dir / ${dir} (the only variable estd's
 // example and dev configs use) and paths relative to the file.
 func caPaths(configFile string) (opensslPaths, error) {
+	sec, name, err := defaultCASection(configFile)
+	if err != nil {
+		return opensslPaths{}, err
+	}
+	expand := func(v string) (string, error) {
+		v = strings.NewReplacer("${dir}", sec["dir"], "$dir", sec["dir"]).Replace(v)
+		if strings.Contains(v, "$") {
+			return "", fmt.Errorf("openssl: %s: can't expand %q (only $dir is supported)", configFile, v)
+		}
+		if v != "" && !filepath.IsAbs(v) {
+			v = filepath.Join(filepath.Dir(configFile), v)
+		}
+		return v, nil
+	}
+	var p opensslPaths
+	if p.database, err = expand(sec["database"]); err != nil {
+		return p, err
+	}
+	if p.database == "" {
+		return p, fmt.Errorf("openssl: %s: section [%s] has no database", configFile, name)
+	}
+	if p.newCerts, err = expand(sec["new_certs_dir"]); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+// defaultCASection reads an openssl.cnf and returns the settings of the
+// section [ca] default_ca names, and its name.
+func defaultCASection(configFile string) (map[string]string, string, error) {
 	data, err := os.ReadFile(configFile)
 	if err != nil {
-		return opensslPaths{}, fmt.Errorf("openssl: read %s: %w", configFile, err)
+		return nil, "", fmt.Errorf("openssl: read %s: %w", configFile, err)
 	}
 	sections := map[string]map[string]string{}
 	cur := ""
@@ -151,27 +181,7 @@ func caPaths(configFile string) (opensslPaths, error) {
 	name := sections["ca"]["default_ca"]
 	sec := sections[name]
 	if name == "" || sec == nil {
-		return opensslPaths{}, fmt.Errorf("openssl: %s: no [ca] default_ca section", configFile)
+		return nil, "", fmt.Errorf("openssl: %s: no [ca] default_ca section", configFile)
 	}
-	expand := func(v string) (string, error) {
-		v = strings.NewReplacer("${dir}", sec["dir"], "$dir", sec["dir"]).Replace(v)
-		if strings.Contains(v, "$") {
-			return "", fmt.Errorf("openssl: %s: can't expand %q (only $dir is supported)", configFile, v)
-		}
-		if v != "" && !filepath.IsAbs(v) {
-			v = filepath.Join(filepath.Dir(configFile), v)
-		}
-		return v, nil
-	}
-	var p opensslPaths
-	if p.database, err = expand(sec["database"]); err != nil {
-		return p, err
-	}
-	if p.database == "" {
-		return p, fmt.Errorf("openssl: %s: section [%s] has no database", configFile, name)
-	}
-	if p.newCerts, err = expand(sec["new_certs_dir"]); err != nil {
-		return p, err
-	}
-	return p, nil
+	return sec, name, nil
 }

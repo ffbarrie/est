@@ -362,3 +362,18 @@ func TestIssueCertificate_RevocationURLs(t *testing.T) {
 		t.Errorf("OCSPServer = %v", cert.OCSPServer)
 	}
 }
+
+// TestIssueCertificate_Clock: with Now set, certificates are dated by it.
+func TestIssueCertificate_Clock(t *testing.T) {
+	localCA, _ := newTestLocalCA(t)
+	fake := time.Now().Add(400 * 24 * time.Hour).Truncate(time.Second)
+	localCA.Now = func() time.Time { return fake }
+	csr, _ := genCSR(t, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "future"}})
+	cert, err := localCA.IssueCertificate(context.Background(), csr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cert.NotBefore.Equal(fake.Add(-5*time.Minute)) || !cert.NotAfter.Equal(fake.Add(24*time.Hour)) {
+		t.Errorf("dated %v to %v, fake now %v", cert.NotBefore, cert.NotAfter, fake)
+	}
+}

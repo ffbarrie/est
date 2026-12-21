@@ -35,6 +35,11 @@ type CA struct {
 	caCert            *x509.Certificate
 	extensionsSection string
 
+	// Dates, if set, gives the validity of each certificate issued, passed
+	// as -startdate/-enddate (the development build's fake clock); nil:
+	// openssl dates them from the system clock and default_days.
+	Dates func() (notBefore, notAfter time.Time)
+
 	// mu serializes `openssl ca` invocations from this process against the
 	// shared index.txt/serial state; runCA also takes a file lock so that
 	// another estd process (e.g. `estd revoke`) is serialized too.
@@ -138,16 +143,25 @@ func (c *CA) IssueCertificate(ctx context.Context, csr *x509.CertificateRequest)
 }
 
 func (c *CA) runOpenSSLCA(ctx context.Context, csrPath, certPath string) error {
-	_, err := c.runCA(ctx,
+	args := []string{
 		"-batch",
 		"-config", c.configFile,
 		"-in", csrPath,
 		"-out", certPath,
 		"-notext",
 		"-extensions", c.extensionsSection,
-	)
+	}
+	if c.Dates != nil {
+		from, until := c.Dates()
+		args = append(args, "-startdate", opensslTime(from), "-enddate", opensslTime(until))
+	}
+	_, err := c.runCA(ctx, args...)
 	return err
 }
+
+// opensslTime formats t for openssl ca -startdate/-enddate: the
+// four-digit-year form, which it accepts for any year.
+func opensslTime(t time.Time) string { return t.UTC().Format("20060102150405Z") }
 
 // runCA runs `openssl ca` with args, holding both the in-process mutex and
 // a cross-process lock on the CA directory: issuing (the server) and

@@ -211,7 +211,7 @@ func failCall(method, url string, body, out any) error {
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	switch {
-	case resp.StatusCode == http.StatusNotFound && (strings.HasSuffix(url, "/dev/faults") || strings.HasSuffix(url, "/dev/devices")):
+	case resp.StatusCode == http.StatusNotFound && (strings.HasSuffix(url, "/dev/faults") || strings.HasSuffix(url, "/dev/devices") || strings.HasSuffix(url, "/dev/clock")):
 		return errors.New("this estd has no development tools: it isn't a development build (go build -tags estddev), or isn't the estd you meant")
 	case resp.StatusCode >= 300:
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))

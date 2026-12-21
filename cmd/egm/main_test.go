@@ -74,4 +74,12 @@ func TestFactoryFloor(t *testing.T) {
 	step("ram-clear", []string{"ram-clear", "-dir", machine, "-yes"}, 0, "back to factory state")
 	step("factory identity survives", []string{"status", "-dir", machine}, 0, "9999-12-31")
 	step("status missing dir flag", []string{"status"}, 2, "")
+
+	// The machine's own clock.
+	step("clock behind", []string{"-clock", "-1d", "status", "-dir", machine}, 0, "NOT YET VALID")
+	step("clock shown", []string{"-clock=400d", "status", "-dir", machine}, 0, "(+400d from the real time)")
+	step("clock real", []string{"status", "-dir", machine}, 0, "")
+	step("clock missing value", []string{"-clock"}, 2, "needs an offset")
+	step("clock bad value", []string{"-clock", "soon", "status", "-dir", machine}, 2, "clock offset")
+	step("clock without command", []string{"-clock", "1d"}, 2, "")
 }

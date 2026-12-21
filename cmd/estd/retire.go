@@ -82,8 +82,15 @@ func findStranded(ctx context.Context, st store.Store, clientCAs, intermediates 
 		if !now.Before(c.NotAfter) {
 			continue // expired: nothing to renew
 		}
+		// Whether the roots still cover it, checked at its own start
+		// for a certificate not yet valid (dated ahead, e.g. by a
+		// development build's fake clock): it will renew from then.
+		at := now
+		if at.Before(c.NotBefore) {
+			at = c.NotBefore
+		}
 		if _, err := c.Verify(x509.VerifyOptions{
-			Roots: clientCAs, Intermediates: intermediates, CurrentTime: now,
+			Roots: clientCAs, Intermediates: intermediates, CurrentTime: at,
 			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}); err == nil {
 			continue // can still authenticate to renew

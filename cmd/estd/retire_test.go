@@ -25,6 +25,11 @@ import (
 // until notAfter, for device (vendor/serial, or "" for none).
 func issueInto(t *testing.T, st store.Store, certFile, keyFile string, serial int64, notAfter time.Time, device string) *x509.Certificate {
 	t.Helper()
+	return issueIntoFrom(t, st, certFile, keyFile, serial, time.Now().Add(-48*time.Hour), notAfter, device)
+}
+
+func issueIntoFrom(t *testing.T, st store.Store, certFile, keyFile string, serial int64, notBefore, notAfter time.Time, device string) *x509.Certificate {
+	t.Helper()
 	caCert, caKey, err := ca.LoadCAKeyPair(certFile, keyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +37,7 @@ func issueInto(t *testing.T, st store.Store, certFile, keyFile string, serial in
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "machine", SerialNumber: device},
-		NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: notAfter,
+		NotBefore: notBefore, NotAfter: notAfter,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}, caCert, key.Public(), caKey)
 	if err != nil {
@@ -224,6 +229,13 @@ func TestCheckNotStranding(t *testing.T) {
 	st.Revoke(ctx, live.SerialNumber, store.Revocation{RevokedAt: time.Now(), ReasonCode: 1})
 	if err := checkNotStranding(ctx, &retired, st, newRoot); err != nil {
 		t.Errorf("retired after revoking it: %v", err)
+	}
+	// A certificate dated ahead (a development build's fake clock) that
+	// the roots cover isn't stranded; one they don't cover is.
+	future := time.Now().Add(400 * 24 * time.Hour)
+	issueIntoFrom(t, st, cfg.CACertFile, strings.TrimSuffix(cfg.CACertFile, ".crt")+".key", 301, future, future.Add(365*24*time.Hour), "acme/AG-6")
+	if err := checkNotStranding(ctx, &retired, st, newRoot); err != nil {
+		t.Errorf("a certificate dated ahead: %v", err)
 	}
 	// An ejbca-style setup has no local CA certificate.
 	if err := checkNotStranding(ctx, &retired, st, nil); err != nil {

@@ -38,8 +38,8 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch, fail, reset
-cmd/estd/dev_on.go      development build only (-tags estddev): forced failures, device reset; dev_off.go is the production no-op
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch, fail, reset, clock
+cmd/estd/dev_on.go      development build only (-tags estddev): forced failures, device reset, fake clock; dev_off.go is the production no-op
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer, revoke, crl) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
@@ -54,6 +54,7 @@ internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/observe/       request traces + log tee into an in-memory event hub; web page and SSE stream (estd watch reads it)
 internal/faults/        forced-failure rules and their /dev/faults API (only linked into the development build)
 internal/devreset/      device reset and its /dev/devices, /dev/reset API (development build only: every file is tagged estddev)
+internal/devclock/      the fake clock and its /dev/clock API (development build only: every file is tagged estddev)
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (signed operator metadata files)
@@ -347,6 +348,17 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   repeated; then `Server.OnRevoke` refreshes the CRL. The local CA keeps no records of its own; any other backend
   (EJBCA) is refused. Vendor metadata and metadata sequences are untouched. Same API rules as forced failures (JSON,
   same origin); `estd reset` without `-yes` is a dry run, and the page asks first.
+- **Fake clock** (`internal/devclock`, `cmd/estd/clock.go`; scope decided with the user: certificate expiry and
+  renewal). Production has hooks only, nil by default: `estapi.Server.Clock` (estd sets `tls.Config.Time =
+  srv.Now`, so client certificates are verified at it), `ca.LocalCA.Now`, and `openssl.CA.Dates` (passed as
+  `-startdate/-enddate`; the dev build's `UseClock` reads `default_days`, openssl's 30 if unset). The development
+  build sets them from a `devclock.Clock` (real time + an in-memory offset, at most 100 years either way), adds a
+  `clock` trace step to every request while moved (`devHooks`, in front of the forced failures), and serves
+  `/dev/clock` (same API rules). Approvals, CRLs, vendor metadata and factory CRLs keep the real time (`estd approve`
+  is another process). The machine's clock is separate: `estclient.Device.Now` (nil: time.Now) is used by every
+  certificate check in the client, set by `egm -clock OFFSET` before the command (`cli.Program.open`); the client keeps
+  its own offset parser (no shared code with estd). `findStranded` checks a certificate not yet valid at its
+  `NotBefore`, so certificates dated ahead don't stop estd from starting once the clock is back.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

@@ -240,7 +240,8 @@ func (m *Device) estClient(serverURL string, anchors []*x509.Certificate, client
 			}
 			if _, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
 				Roots: roots, Intermediates: inter, DNSName: host,
-				KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				CurrentTime: m.now(),
 			}); err != nil {
 				return fmt.Errorf("estclient: EST server certificate not trusted: %w", err)
 			}
@@ -352,7 +353,8 @@ func (m *Device) acceptOperatorCert(certs []*x509.Certificate, pub crypto.Public
 	}
 	chains, err := issued.Verify(x509.VerifyOptions{
 		Roots: roots, Intermediates: inter,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		CurrentTime: m.now(),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: does not verify to the operator trust anchor for client auth: %v", ErrBadEnrollResponse, err)
