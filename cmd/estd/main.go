@@ -104,7 +104,7 @@ func run(configPath string) error {
 		}
 	}
 	if len(cfg.Vendors) > 0 {
-		srv.Vendors, srv.Devices, err = loadVendors(cfg)
+		srv.Vendors, srv.Devices, err = loadVendors(cfg, fileStore)
 		if err != nil {
 			return err
 		}

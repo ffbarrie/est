@@ -3,7 +3,9 @@ package devices
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -51,13 +53,40 @@ type Source struct {
 	// ValidManufacturerID), with ProfileGSAG2S only: every EGM ID in the
 	// file must start with it.
 	ManufacturerID string
+
+	// Anchors are the vendor's trust anchors, which a signed metadata
+	// file's signer must chain to (see VerifySignedMetadata).
+	Anchors []*x509.Certificate
+	// RequireSigned refuses a plain (unsigned) metadata file. A signed
+	// file is verified whether or not this is set.
+	RequireSigned bool
+	// Operator is who estd is: a signed file must name it.
+	Operator string
+	// Sequences remembers the highest sequence accepted per vendor, so an
+	// older signed list put back in place is refused, also across
+	// restarts. Nil: not checked (read-only tools).
+	Sequences SequenceStore
 }
+
+// SequenceStore persists, per vendor, the sequence and payload digest of
+// the newest signed metadata file accepted. *store.FileStore implements it.
+type SequenceStore interface {
+	// MetadataSequence returns 0, "" if none was recorded.
+	MetadataSequence(ctx context.Context, vendorID string) (seq uint64, digest string, err error)
+	SetMetadataSequence(ctx context.Context, vendorID string, seq uint64, digest string) error
+}
+
+// ErrMetadataRollback means a signed metadata file is older than one
+// already accepted, or has the same sequence with different content.
+var ErrMetadataRollback = errors.New("devices: signed metadata replays or rolls back an accepted list")
 
 type vendorFile struct {
 	vendorID       string
 	path           string
 	profile        string
 	manufacturerID string
+	src            Source
+	sequence       uint64 // of the loaded signed file; 0 if plain
 
 	mu      sync.Mutex
 	modTime time.Time
@@ -90,7 +119,10 @@ func NewFileRegistry(sources map[string]Source) (*FileRegistry, error) {
 		default:
 			return nil, fmt.Errorf("devices: vendor %q: unknown identity profile %q", vendorID, src.Profile)
 		}
-		vf := &vendorFile{vendorID: vendorID, path: src.Path, profile: src.Profile, manufacturerID: src.ManufacturerID}
+		if src.RequireSigned && len(src.Anchors) == 0 {
+			return nil, fmt.Errorf("devices: vendor %q: signed metadata required but no trust anchors given", vendorID)
+		}
+		vf := &vendorFile{vendorID: vendorID, path: src.Path, profile: src.Profile, manufacturerID: src.ManufacturerID, src: src}
 		if _, err := vf.reloadIfChanged(); err != nil {
 			return nil, err
 		}
@@ -116,7 +148,7 @@ func (vf *vendorFile) lookup(serial string) (*Device, error) {
 		slog.Error("devices: reload failed, keeping previously loaded metadata",
 			"vendor", vf.vendorID, "file", vf.path, "err", err)
 	} else if reloaded {
-		slog.Info("devices: reloaded metadata", "vendor", vf.vendorID, "file", vf.path, "devices", len(vf.devices))
+		slog.Info("devices: reloaded metadata", "vendor", vf.vendorID, "file", vf.path, "devices", len(vf.devices), "signed_sequence", vf.sequence)
 	}
 
 	d, ok := vf.devices[serial]
@@ -149,7 +181,7 @@ func (vf *vendorFile) reloadIfChangedLocked() (bool, error) {
 		return false, nil
 	}
 
-	devices, err := parseMetadataFile(vf.vendorID, vf.profile, vf.manufacturerID, vf.path)
+	devices, seq, err := vf.load()
 	if err != nil {
 		// Record the stat anyway so a broken file is reported once, not on
 		// every lookup, until it changes again.
@@ -158,20 +190,59 @@ func (vf *vendorFile) reloadIfChangedLocked() (bool, error) {
 		}
 		return false, err
 	}
-	vf.devices, vf.modTime, vf.size = devices, info.ModTime(), info.Size()
+	vf.devices, vf.sequence, vf.modTime, vf.size = devices, seq, info.ModTime(), info.Size()
 	return true, nil
 }
 
-func parseMetadataFile(vendorID, profile, manufacturerID, path string) (map[string]*Device, error) {
-	data, err := os.ReadFile(path)
+// load reads and checks the vendor's file: plain, or signed (verified,
+// for this operator, not older than the last accepted, which it then
+// records).
+func (vf *vendorFile) load() (map[string]*Device, uint64, error) {
+	data, err := os.ReadFile(vf.path)
 	if err != nil {
-		return nil, fmt.Errorf("devices: read %s metadata: %w", vendorID, err)
+		return nil, 0, fmt.Errorf("devices: read %s metadata: %w", vf.vendorID, err)
 	}
-	devices, err := parseMetadata(vendorID, profile, manufacturerID, data)
+	wrap := func(err error) error { return fmt.Errorf("devices: %s metadata %s: %w", vf.vendorID, vf.path, err) }
+	if !isSigned(data) {
+		if vf.src.RequireSigned {
+			return nil, 0, wrap(errors.New("the vendor's metadata must be signed (require_signed_metadata), and this file isn't"))
+		}
+		devices, err := parseMetadata(vf.vendorID, vf.profile, vf.manufacturerID, data)
+		if err != nil {
+			return nil, 0, wrap(err)
+		}
+		return devices, 0, nil
+	}
+	if vf.src.Operator == "" {
+		return nil, 0, wrap(errors.New("the file is signed, but estd has no operator_id to check it against"))
+	}
+	sm, err := VerifySignedMetadata(data, vf.src.Anchors, vf.src.Operator, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("devices: %s metadata %s: %w", vendorID, path, err)
+		return nil, 0, wrap(err)
 	}
-	return devices, nil
+	ctx := context.Background()
+	if vf.src.Sequences != nil {
+		last, digest, err := vf.src.Sequences.MetadataSequence(ctx, vf.vendorID)
+		if err != nil {
+			return nil, 0, wrap(err)
+		}
+		if sm.Sequence < last {
+			return nil, 0, wrap(fmt.Errorf("%w: sequence %d, already accepted %d", ErrMetadataRollback, sm.Sequence, last))
+		}
+		if sm.Sequence == last && sm.Digest != digest {
+			return nil, 0, wrap(fmt.Errorf("%w: sequence %d was already accepted with other content", ErrMetadataRollback, sm.Sequence))
+		}
+	}
+	devices, err := checkDevices(vf.vendorID, vf.profile, vf.manufacturerID, sm.Devices)
+	if err != nil {
+		return nil, 0, wrap(err)
+	}
+	if vf.src.Sequences != nil {
+		if err := vf.src.Sequences.SetMetadataSequence(ctx, vf.vendorID, sm.Sequence, sm.Digest); err != nil {
+			return nil, 0, wrap(err)
+		}
+	}
+	return devices, sm.Sequence, nil
 }
 
 // parseMetadata parses one vendor's metadata file contents. Vendors are
@@ -189,11 +260,16 @@ func parseMetadata(vendorID, profile, manufacturerID string, data []byte) (map[s
 	if err := dec.Decode(&mf); err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
+	return checkDevices(vendorID, profile, manufacturerID, mf.Devices)
+}
 
-	devices := make(map[string]*Device, len(mf.Devices))
-	cns := make(map[string]string, len(mf.Devices)) // folded CN -> serial
-	for i := range mf.Devices {
-		d := mf.Devices[i]
+// checkDevices applies parseMetadata's rules to a device list, from a
+// plain or a signed file.
+func checkDevices(vendorID, profile, manufacturerID string, list []Device) (map[string]*Device, error) {
+	devices := make(map[string]*Device, len(list))
+	cns := make(map[string]string, len(list)) // folded CN -> serial
+	for i := range list {
+		d := list[i]
 		if d.SerialNumber == "" {
 			return nil, fmt.Errorf("device #%d has no serial_number", i+1)
 		}

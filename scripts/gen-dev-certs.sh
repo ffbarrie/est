@@ -107,18 +107,23 @@ chmod 0644 "$OUT_DIR/vendors/kiosk-root.crt"
 "$VENDORCA" ship -dir "$OUT_DIR/vendor-pki/kiosk" -operator dev-casino -out "$OUT_DIR/vendors/kiosk-devices.json" \
   -serial K-000001 -model "Cashier Kiosk" >/dev/null
 
-VENDORS_JSON='"vendors": [
+# Both vendors sign the lists they ship to "dev-casino" (vendorca init
+# creates the signer), and estd insists on it.
+VENDORS_JSON='"operator_id": "dev-casino",
+  "vendors": [
     {
       "id": "acme",
       "name": "Acme Gaming",
       "identity_profile": "gsa-g2s",
       "gsa_manufacturer_id": "ACM",
+      "require_signed_metadata": true,
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     },
     {
       "id": "kiosk",
       "name": "Kiosk Co",
+      "require_signed_metadata": true,
       "trust_anchor_files": ["/etc/estd/vendors/kiosk-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/kiosk-devices.json"
     }

@@ -2,6 +2,7 @@ package vendorpki
 
 import (
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -23,15 +24,51 @@ func issueSerials(t *testing.T, pki string, serials ...string) {
 
 func readMeta(t *testing.T, path string) map[string]ShippedDevice {
 	t.Helper()
-	mf, err := readMetadataFile(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("readMetadataFile: %v", err)
+		t.Fatal(err)
+	}
+	var list []ShippedDevice
+	if isSignedMetadata(raw) {
+		p, err := readSignedMetadata(raw)
+		if err != nil {
+			t.Fatalf("readSignedMetadata: %v", err)
+		}
+		list = p.Devices
+	} else {
+		var mf metadataFile
+		if err := json.Unmarshal(raw, &mf); err != nil {
+			t.Fatal(err)
+		}
+		list = mf.Devices
 	}
 	out := map[string]ShippedDevice{}
-	for _, d := range mf.Devices {
+	for _, d := range list {
 		out[d.SerialNumber] = d
 	}
 	return out
+}
+
+// devicesJSON is the "devices" document of a metadata file: the file
+// itself if plain, the signed payload if signed.
+func devicesJSON(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isSignedMetadata(raw) {
+		return raw
+	}
+	var jws jwsFlattened
+	if err := json.Unmarshal(raw, &jws); err != nil {
+		t.Fatal(err)
+	}
+	p, err := base64.RawURLEncoding.DecodeString(jws.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestShip_WritesOperatorMetadata(t *testing.T) {
@@ -39,11 +76,11 @@ func TestShip_WritesOperatorMetadata(t *testing.T) {
 	issueSerials(t, pki, "AG-1", "AG-2", "AG-3")
 	meta := filepath.Join(t.TempDir(), "casino-a", "acme-devices.json")
 
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-2", "AG-1"},
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-2", "AG-1"},
 		Model: "Phoenix 27", Attributes: map[string]string{"cabinet": "upright"}}); err != nil {
 		t.Fatalf("Ship: %v", err)
 	}
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-3"}, Model: "Phoenix 32"}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-3"}, Model: "Phoenix 32"}); err != nil {
 		t.Fatalf("second Ship: %v", err)
 	}
 
@@ -54,7 +91,7 @@ func TestShip_WritesOperatorMetadata(t *testing.T) {
 
 	// Exact on-disk shape: the file estd reads as device_metadata_file —
 	// a "devices" array, sorted by serial, no vendor field, no extras.
-	raw, _ := os.ReadFile(meta)
+	raw := devicesJSON(t, meta)
 	var shape struct {
 		Devices []map[string]any `json:"devices"`
 	}
@@ -81,7 +118,7 @@ func TestShip_WritesOperatorMetadata(t *testing.T) {
 	}
 
 	// Re-shipping to the same operator updates the record.
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-1"}, Model: "Phoenix 27 Deluxe"}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-1"}, Model: "Phoenix 27 Deluxe"}); err != nil {
 		t.Fatalf("re-ship: %v", err)
 	}
 	if got := readMeta(t, meta); got["AG-1"].Model != "Phoenix 27 Deluxe" || got["AG-1"].Attributes != nil || len(got) != 3 {
@@ -96,7 +133,7 @@ func TestShip_KeepsOtherRecords(t *testing.T) {
 	if err := os.WriteFile(meta, []byte(`{"devices": [{"serial_number": "LEGACY-9", "model": "Old"}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-1"}}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"AG-1"}}); err != nil {
 		t.Fatalf("Ship: %v", err)
 	}
 	if got := readMeta(t, meta); got["LEGACY-9"].Model != "Old" || len(got) != 2 {
@@ -110,7 +147,7 @@ func TestShip_Refusals(t *testing.T) {
 	dir := t.TempDir()
 	metaA := filepath.Join(dir, "a.json")
 	metaB := filepath.Join(dir, "b.json")
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1"}}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1"}}); err != nil {
 		t.Fatalf("Ship: %v", err)
 	}
 	bad := filepath.Join(dir, "bad.json")
@@ -135,7 +172,7 @@ func TestShip_Refusals(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := Ship(pki, tc.opts)
+			_, err := Ship(pki, tc.opts)
 			if err == nil || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
 				t.Errorf("err = %v, want %v", err, tc.wantErr)
 			}
@@ -148,7 +185,7 @@ func TestShip_Refusals(t *testing.T) {
 	if got := readMeta(t, metaA); len(got) != 1 {
 		t.Errorf("casino-a file changed: %+v", got)
 	}
-	if err := Ship(t.TempDir(), ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1"}}); err == nil {
+	if _, err := Ship(t.TempDir(), ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1"}}); err == nil {
 		t.Error("Ship without a PKI: expected error")
 	}
 }
@@ -159,23 +196,23 @@ func TestTransfer(t *testing.T) {
 	issueSerials(t, pki, "AG-1", "AG-2")
 	dir := t.TempDir()
 	metaA, metaB := filepath.Join(dir, "a.json"), filepath.Join(dir, "b.json")
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1", "AG-2"}}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: metaA, Serials: []string{"AG-1", "AG-2"}}); err != nil {
 		t.Fatalf("Ship: %v", err)
 	}
 
-	if err := Unship(pki, "casino-b", metaB, []string{"AG-1"}); !errors.Is(err, ErrNotShipped) {
+	if _, err := Unship(pki, "casino-b", metaB, []string{"AG-1"}); !errors.Is(err, ErrNotShipped) {
 		t.Errorf("unship from wrong operator err = %v, want ErrNotShipped", err)
 	}
-	if err := Unship(pki, "casino-a", metaA, []string{"AG-1"}); err != nil {
+	if _, err := Unship(pki, "casino-a", metaA, []string{"AG-1"}); err != nil {
 		t.Fatalf("Unship: %v", err)
 	}
 	if got := readMeta(t, metaA); len(got) != 1 || got["AG-2"].SerialNumber == "" {
 		t.Errorf("casino-a after unship = %+v, want only AG-2", got)
 	}
-	if err := Unship(pki, "casino-a", metaA, []string{"AG-1"}); !errors.Is(err, ErrNotShipped) {
+	if _, err := Unship(pki, "casino-a", metaA, []string{"AG-1"}); !errors.Is(err, ErrNotShipped) {
 		t.Errorf("second unship err = %v, want ErrNotShipped", err)
 	}
-	if err := Ship(pki, ShipOptions{Operator: "casino-b", MetadataFile: metaB, Serials: []string{"AG-1"}}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-b", MetadataFile: metaB, Serials: []string{"AG-1"}}); err != nil {
 		t.Fatalf("ship to casino-b after unship: %v", err)
 	}
 	if got := readMeta(t, metaB); len(got) != 1 {
@@ -192,9 +229,9 @@ func TestTransfer(t *testing.T) {
 	}
 
 	for name, call := range map[string]func() error{
-		"no serials":   func() error { return Unship(pki, "casino-a", metaA, nil) },
-		"bad operator": func() error { return Unship(pki, "a/b", metaA, []string{"AG-2"}) },
-		"no PKI":       func() error { return Unship(t.TempDir(), "casino-a", metaA, []string{"AG-2"}) },
+		"no serials":   func() error { _, err := Unship(pki, "casino-a", metaA, nil); return err },
+		"bad operator": func() error { _, err := Unship(pki, "a/b", metaA, []string{"AG-2"}); return err },
+		"no PKI":       func() error { _, err := Unship(t.TempDir(), "casino-a", metaA, []string{"AG-2"}); return err },
 	} {
 		if err := call(); err == nil {
 			t.Errorf("%s: expected error", name)
@@ -210,10 +247,10 @@ func TestShip_WithoutEGMID(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := filepath.Join(t.TempDir(), "devices.json")
-	if err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"K-1"}}); err != nil {
+	if _, err := Ship(pki, ShipOptions{Operator: "casino-a", MetadataFile: meta, Serials: []string{"K-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := os.ReadFile(meta)
+	raw := devicesJSON(t, meta)
 	if strings.Contains(string(raw), "egm_id") {
 		t.Errorf("egm_id written for a device without one: %s", raw)
 	}

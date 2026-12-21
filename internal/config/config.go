@@ -17,6 +17,7 @@ import (
 var (
 	vendorIDPattern        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 	gsaManufacturerPattern = regexp.MustCompile(`^[A-Z0-9]{3}$`)
+	operatorIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 )
 
 // Duration wraps time.Duration so it can be read from and written to JSON
@@ -91,6 +92,11 @@ type Config struct {
 	// configured, only certificates chaining to client_ca_files are
 	// accepted, exactly as before.
 	Vendors []VendorConfig `json:"vendors,omitempty"`
+
+	// OperatorID is who this estd is to vendors: the operator name a
+	// vendor puts in the signed device metadata it ships here (vendorca
+	// ship -operator). Required if any vendor's metadata is signed.
+	OperatorID string `json:"operator_id,omitempty"`
 
 	// Revocation enables publishing revocations as a CRL and an OCSP
 	// responder on a separate plain-HTTP listener. Optional; "local" and
@@ -237,6 +243,12 @@ type VendorConfig struct {
 	// device that already has certificates: after a RAM clear, or a clone)
 	// or "all".
 	RequireApproval string `json:"require_approval,omitempty"`
+
+	// RequireSignedMetadata refuses an unsigned device_metadata_file: the
+	// file must be signed by a document-signing certificate chaining to
+	// trust_anchor_files, name operator_id, and not be older than the last
+	// one accepted. A signed file is verified even without this.
+	RequireSignedMetadata bool `json:"require_signed_metadata,omitempty"`
 
 	// TrustAnchorFiles are PEM bundles of the CA certificate(s) that issue
 	// this vendor's factory certificates. Trust in them is scoped: a
@@ -529,6 +541,10 @@ func (c *Config) Validate() error {
 		return errors.New("config: approval durations must not be negative")
 	}
 
+	if c.OperatorID != "" && !operatorIDPattern.MatchString(c.OperatorID) {
+		return fmt.Errorf("config: operator_id %q: use 1-64 letters, digits, '.', '_' and '-', starting with a letter or digit", c.OperatorID)
+	}
+
 	vendorIDs := make(map[string]bool, len(c.Vendors))
 	gsaIDs := make(map[string]string, len(c.Vendors))
 	for i, v := range c.Vendors {
@@ -559,6 +575,9 @@ func (c *Config) Validate() error {
 			gsaIDs[v.GSAManufacturerID] = v.ID
 		default:
 			return fmt.Errorf("config: vendors[%q].identity_profile %q must be \"generic\" or \"gsa-g2s\"", v.ID, v.IdentityProfile)
+		}
+		if v.RequireSignedMetadata && c.OperatorID == "" {
+			return fmt.Errorf("config: vendors[%q].require_signed_metadata needs operator_id: the operator name the vendor's signed metadata must carry", v.ID)
 		}
 		if len(v.TrustAnchorFiles) == 0 {
 			return fmt.Errorf("config: vendors[%q].trust_anchor_files must contain at least one CA bundle", v.ID)

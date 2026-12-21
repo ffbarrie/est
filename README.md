@@ -54,6 +54,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   backend and a `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a
   separate plain-HTTP listener, so G2S hosts and other relying parties see them too. See
   [Publishing revocations](#publishing-revocations-crl-and-ocsp).
+- **Signed vendor metadata:** vendors sign the device lists they ship (JWS, by a document-signing certificate under
+  their root), naming the operator and a sequence number; with `require_signed_metadata` estd refuses an unsigned,
+  tampered, older or other-casino list. See [Signed vendor metadata](#signed-vendor-metadata).
 - **Operator approval** (RFC 7030 §4.2.3): per vendor, re-bootstraps or all bootstraps can wait (`202` +
   `Retry-After`) until an operator approves that device *and key* with `estd approve`, so a cloned factory identity
   can't silently replace the real machine. See [Operator approval](#operator-approval-estd-approve).
@@ -139,7 +142,8 @@ field reference below.
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?, ocsp_signature_algorithm?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
-| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, require_approval?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"`; `require_approval` is `"none"` (default), `"rebootstrap"` or `"all"` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates), [Identity profiles](#identity-profiles-generic-and-gsa-g2s) and [Operator approval](#operator-approval-estd-approve) |
+| `operator_id` | if any vendor sets `require_signed_metadata` | This operator's name as vendors put it in the signed device lists they ship (`vendorca ship -operator`), e.g. `"dev-casino"`; 1–64 letters, digits, `.`, `_`, `-` — see [Signed vendor metadata](#signed-vendor-metadata) |
+| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, require_approval?, require_signed_metadata?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"`; `require_approval` is `"none"` (default), `"rebootstrap"` or `"all"`; `require_signed_metadata` (`true`/`false`) refuses an unsigned metadata file — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates), [Identity profiles](#identity-profiles-generic-and-gsa-g2s) and [Operator approval](#operator-approval-estd-approve) |
 | `approval` | no | `{retry_after?, validity?}`: the `Retry-After` sent to a held device (default `"1m"`) and how long an approval stays usable (default `"24h"`) |
 
 ### CA backends
@@ -308,8 +312,56 @@ Rejections are `403` with a short reason, and are logged. Further rules:
   `organizationalUnitName = optional` under the policy section, as in [openssl-ca.example.cnf](openssl-ca.example.cnf));
   `openssl ca` drops fields its policy doesn't list, and the certificate would lose the device serial or its role.
 
-Not yet covered: the metadata channel itself is a trusted file — signing it (so a tampered file is detected) and
-revocation checking of factory certificates are open follow-ups.
+Not yet covered: revocation checking of factory certificates is an open follow-up. The metadata channel can be
+signed (next section).
+
+### Signed vendor metadata
+
+Anyone who can write a vendor's metadata file decides which machines may bootstrap: adding a cloned serial, or putting
+back a machine the vendor had removed. So the vendor **signs** what it ships, and estd checks it:
+
+```json
+"operator_id": "dev-casino",
+"vendors": [{"id": "acme", "require_signed_metadata": true, "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"], ...}]
+```
+
+A signed file is a JSON Web Signature (RFC 7515, flattened JSON serialization), so it stays one file that an atomic
+replace swaps whole:
+
+```json
+{"protected": "<base64url header>", "payload": "<base64url payload>", "signature": "<base64url>"}
+```
+
+The header is `{"alg": "ES256", "typ": "device-metadata+jws", "x5c": ["<signer certificate>"]}` (ES256/384/512,
+RS256 or PS256), and the payload the device list plus what makes it this operator's current list:
+
+```json
+{"operator": "dev-casino", "sequence": 7, "issued_at": "2026-12-20T18:00:00Z", "devices": [ ... ]}
+```
+
+estd accepts it only if:
+
+- **The signer is the vendor's document signer.** Its certificate (`x5c`, plus any intermediates) chains to the
+  vendor's `trust_anchor_files` and is valid now; it has the **document-signing** extended key usage (RFC 9336,
+  `1.3.6.1.5.5.7.3.36`), `digitalSignature`, is not a CA and has **no TLS usage**. Every factory certificate also
+  chains to the vendor root, so this is what keeps one machine's factory key from signing a list. The algorithm must
+  match the key (RSA at least 2048 bits).
+- **It is for this operator**: `operator` equals `operator_id`, so a list Acme signed for another casino is refused.
+- **It is not older than the last list accepted.** estd records the highest `sequence` it accepted per vendor (and
+  the payload's SHA-256) in its store (`metadata-sequence/`), across restarts: a lower sequence, or the same sequence
+  with other content, is refused — so an old list can't be put back to revive a machine the vendor unshipped.
+- `issued_at` is not more than 5 minutes in the future, and the devices pass the usual checks (previous section).
+
+A refused file is handled like any bad file: at startup estd won't start; on reload the previous list stays in effect
+and the error is logged. With `require_signed_metadata` an unsigned file is refused too. Without it, an unsigned file
+loads as before, but a signed one is still verified (so `operator_id` is needed as soon as a vendor signs). The signer
+certificate is checked at the current time, so a vendor must ship again with a renewed signer before it expires.
+
+On the vendor side, `vendorca init` creates the signer (`metadata-signer.crt`, 3 years, never past the root), and
+`ship`/`unship` sign every file they write, with the next sequence for that operator
+(`<pki>/metadata-sequences.json`, kept above the current file's). `vendorca metadata-signer -dir <pki>` adds a signer
+to a PKI made before signing existed; `-renew` replaces it (the old certificate moves to `retired-signers/`, its key is
+deleted). A PKI without a signer writes plain files, and `ship` says so.
 
 ### Simulating the factory floor: `vendorca` and `egm`
 
@@ -389,7 +441,8 @@ serials to expect by writing that operator's device metadata file — exactly th
   transfer between casinos is `unship` from the old operator, then `ship` to the new one, so no machine is expected by
   two casinos at once.
 - `ship` adds or updates records and keeps existing ones; `unship` removes records. The file is written atomically
-  (sorted by serial), so a running estd hot-reloads a complete file.
+  (sorted by serial), so a running estd hot-reloads a complete file, and **signed** for that operator with the next
+  sequence number (see [Signed vendor metadata](#signed-vendor-metadata)); the command reports the sequence.
 
 ### Generic devices: `device`
 
@@ -881,8 +934,7 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
 - **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.
-- **Signed vendor metadata** and **revocation checking of factory certificates** (see
-  [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
+- **Revocation checking of factory certificates** (see [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
 - **An HA store and a tamper-evident audit log** in place of the file store, for production use.
 
 ## Architecture

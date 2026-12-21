@@ -63,6 +63,7 @@ jobs:
           - { pkg: ./internal/estclient, name: FuzzDecodeCertsOnly }
           - { pkg: ./internal/pkcs7, name: FuzzDecodeCertsOnly }
           - { pkg: ./internal/devices, name: FuzzParseMetadata }
+          - { pkg: ./internal/devices, name: FuzzVerifySignedMetadata }
           - { pkg: ./internal/vendorpki, name: FuzzSign }
     name: fuzz (${{ matrix.target.name }} ${{ matrix.target.pkg }})
     steps:

@@ -87,46 +87,56 @@ type ShipOptions struct {
 	Attributes map[string]string
 }
 
+// Written describes the metadata file a Ship or Unship wrote.
+type Written struct {
+	// Signed: the file is signed (the PKI has a metadata signer), with
+	// this operator's next Sequence. Unsigned files have Sequence 0.
+	Signed   bool
+	Sequence uint64
+	// Devices is how many devices the file lists.
+	Devices int
+}
+
 // Ship records a shipment: every serial must have been issued by this
 // factory CA and must not currently be shipped to another operator. The
 // operator's metadata file gains (or updates) a record per serial, and the
 // vendor's ledger records where each serial went. Records already in the
 // metadata file for other serials are kept.
-func Ship(pkiDir string, opts ShipOptions) error {
+func Ship(pkiDir string, opts ShipOptions) (*Written, error) {
 	if !operatorPattern.MatchString(opts.Operator) {
-		return fmt.Errorf("vendorpki: invalid operator %q: use letters, digits, '.', '_' and '-' (max 64)", opts.Operator)
+		return nil, fmt.Errorf("vendorpki: invalid operator %q: use letters, digits, '.', '_' and '-' (max 64)", opts.Operator)
 	}
 	if opts.MetadataFile == "" {
-		return errors.New("vendorpki: metadata file is required")
+		return nil, errors.New("vendorpki: metadata file is required")
 	}
 	if len(opts.Serials) == 0 {
-		return errors.New("vendorpki: no serials to ship")
+		return nil, errors.New("vendorpki: no serials to ship")
 	}
 
 	ledger, err := readLedger(pkiDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	seen := map[string]bool{}
 	for _, serial := range opts.Serials {
 		if !serialPattern.MatchString(serial) {
-			return fmt.Errorf("vendorpki: invalid serial %q", serial)
+			return nil, fmt.Errorf("vendorpki: invalid serial %q", serial)
 		}
 		if seen[serial] {
-			return fmt.Errorf("vendorpki: serial %s listed twice in one shipment", serial)
+			return nil, fmt.Errorf("vendorpki: serial %s listed twice in one shipment", serial)
 		}
 		seen[serial] = true
 		if _, err := os.Stat(filepath.Join(pkiDir, issuedDirName, serial+".crt")); err != nil {
-			return fmt.Errorf("%w: %s", ErrNotIssued, serial)
+			return nil, fmt.Errorf("%w: %s", ErrNotIssued, serial)
 		}
 		if s, ok := ledger[serial]; ok && s.Operator != opts.Operator {
-			return fmt.Errorf("%w: %s is at %q; unship it there first", ErrShippedElsewhere, serial, s.Operator)
+			return nil, fmt.Errorf("%w: %s is at %q; unship it there first", ErrShippedElsewhere, serial, s.Operator)
 		}
 	}
 
-	mf, err := readMetadataFile(opts.MetadataFile)
+	mf, fileSeq, err := readMetadataFile(opts.MetadataFile, opts.Operator)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bySerial := make(map[string]ShippedDevice, len(mf.Devices)+len(opts.Serials))
 	for _, d := range mf.Devices {
@@ -136,7 +146,7 @@ func Ship(pkiDir string, opts ShipOptions) error {
 	for _, serial := range opts.Serials {
 		id, err := EGMID(pkiDir, serial)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		egmIDs[serial] = id
 	}
@@ -146,34 +156,35 @@ func Ship(pkiDir string, opts ShipOptions) error {
 		ledger[serial] = shipment{Operator: opts.Operator, ShippedAt: now}
 	}
 
-	if err := writeMetadataFile(opts.MetadataFile, bySerial); err != nil {
-		return err
+	w, err := writeMetadataFile(pkiDir, opts.Operator, opts.MetadataFile, bySerial, fileSeq)
+	if err != nil {
+		return nil, err
 	}
-	return writeLedger(pkiDir, ledger)
+	return w, writeLedger(pkiDir, ledger)
 }
 
 // Unship removes serials from an operator's metadata file and the vendor's
 // ledger — the first half of moving a machine to another operator (or
 // retiring it). Each serial must currently be shipped to that operator.
-func Unship(pkiDir, operator, metadataFile string, serials []string) error {
+func Unship(pkiDir, operator, metadataFile string, serials []string) (*Written, error) {
 	if !operatorPattern.MatchString(operator) {
-		return fmt.Errorf("vendorpki: invalid operator %q", operator)
+		return nil, fmt.Errorf("vendorpki: invalid operator %q", operator)
 	}
 	if len(serials) == 0 {
-		return errors.New("vendorpki: no serials to unship")
+		return nil, errors.New("vendorpki: no serials to unship")
 	}
 	ledger, err := readLedger(pkiDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, serial := range serials {
 		if s, ok := ledger[serial]; !ok || s.Operator != operator {
-			return fmt.Errorf("%w: %s (operator %q)", ErrNotShipped, serial, operator)
+			return nil, fmt.Errorf("%w: %s (operator %q)", ErrNotShipped, serial, operator)
 		}
 	}
-	mf, err := readMetadataFile(metadataFile)
+	mf, fileSeq, err := readMetadataFile(metadataFile, operator)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bySerial := make(map[string]ShippedDevice, len(mf.Devices))
 	for _, d := range mf.Devices {
@@ -183,10 +194,11 @@ func Unship(pkiDir, operator, metadataFile string, serials []string) error {
 		delete(bySerial, serial)
 		delete(ledger, serial)
 	}
-	if err := writeMetadataFile(metadataFile, bySerial); err != nil {
-		return err
+	w, err := writeMetadataFile(pkiDir, operator, metadataFile, bySerial, fileSeq)
+	if err != nil {
+		return nil, err
 	}
-	return writeLedger(pkiDir, ledger)
+	return w, writeLedger(pkiDir, ledger)
 }
 
 func copyAttrs(a map[string]string) map[string]string {
@@ -226,36 +238,80 @@ func writeLedger(pkiDir string, ledger map[string]shipment) error {
 	return writeFileAtomic(filepath.Join(pkiDir, shipmentsFile), append(data, '\n'), 0o644)
 }
 
-// readMetadataFile reads an operator metadata file, strictly (same rules
-// as estd: unknown fields rejected). A missing file is an empty one.
-func readMetadataFile(path string) (*metadataFile, error) {
+// readMetadataFile reads an operator metadata file, plain or signed,
+// strictly (same rules as estd: unknown fields rejected). A missing file is
+// an empty one. A signed file must be for operator; its sequence is
+// returned (0 for a plain file).
+func readMetadataFile(path, operator string) (*metadataFile, uint64, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &metadataFile{}, nil
+		return &metadataFile{}, 0, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("vendorpki: read %s: %w", path, err)
+		return nil, 0, fmt.Errorf("vendorpki: read %s: %w", path, err)
+	}
+	if isSignedMetadata(data) {
+		p, err := readSignedMetadata(data)
+		if err != nil {
+			return nil, 0, fmt.Errorf("vendorpki: parse %s: %w", path, err)
+		}
+		if p.Operator != operator {
+			return nil, 0, fmt.Errorf("vendorpki: %s is operator %q's list, not %q's", path, p.Operator, operator)
+		}
+		return &metadataFile{Devices: p.Devices}, p.Sequence, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var mf metadataFile
 	if err := dec.Decode(&mf); err != nil {
-		return nil, fmt.Errorf("vendorpki: parse %s: %w", path, err)
+		return nil, 0, fmt.Errorf("vendorpki: parse %s: %w", path, err)
 	}
-	return &mf, nil
+	return &mf, 0, nil
 }
 
-func writeMetadataFile(path string, bySerial map[string]ShippedDevice) error {
-	mf := metadataFile{Devices: make([]ShippedDevice, 0, len(bySerial))}
+// writeMetadataFile writes operator's list: signed with the next sequence
+// for operator if the PKI has a metadata signer, else plain. The sequence
+// is above both the ledger's and the current file's (fileSeq), and the
+// ledger is advanced only once the file is in place.
+func writeMetadataFile(pkiDir, operator, path string, bySerial map[string]ShippedDevice, fileSeq uint64) (*Written, error) {
+	list := make([]ShippedDevice, 0, len(bySerial))
 	for _, d := range bySerial {
-		mf.Devices = append(mf.Devices, d)
+		list = append(list, d)
 	}
-	sort.Slice(mf.Devices, func(i, j int) bool { return mf.Devices[i].SerialNumber < mf.Devices[j].SerialNumber })
-	data, err := json.MarshalIndent(mf, "", "  ")
+	sort.Slice(list, func(i, j int) bool { return list[i].SerialNumber < list[j].SerialNumber })
+
+	signer, err := MetadataSigner(pkiDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writeFileAtomic(path, append(data, '\n'), 0o644)
+	if signer == nil {
+		data, err := json.MarshalIndent(metadataFile{Devices: list}, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(path, append(data, '\n'), 0o644); err != nil {
+			return nil, err
+		}
+		return &Written{Devices: len(list)}, nil
+	}
+
+	seqs, err := readSequences(pkiDir)
+	if err != nil {
+		return nil, err
+	}
+	seq := max(seqs[operator], fileSeq) + 1
+	data, err := signMetadata(pkiDir, signedPayload{Operator: operator, Sequence: seq, IssuedAt: time.Now().UTC().Truncate(time.Second), Devices: list})
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(path, data, 0o644); err != nil {
+		return nil, err
+	}
+	seqs[operator] = seq
+	if err := writeSequences(pkiDir, seqs); err != nil {
+		return nil, err
+	}
+	return &Written{Signed: true, Sequence: seq, Devices: len(list)}, nil
 }
 
 // writeFileAtomic replaces path via a temp file and rename, so a reader

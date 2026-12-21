@@ -181,7 +181,9 @@ func Init(dir, vendorName, gsaManufacturerID string) error {
 			return err
 		}
 	}
-	return nil
+	// The key that signs the device lists shipped to operators.
+	_, err = IssueMetadataSigner(dir, false)
+	return err
 }
 
 // SignOptions controls a factory certificate.

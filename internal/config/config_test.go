@@ -683,3 +683,29 @@ func TestLoad_Approval(t *testing.T) {
 		t.Errorf("loaded %+v %+v", c.Approval, c.Vendors)
 	}
 }
+
+func TestValidate_SignedMetadata(t *testing.T) {
+	c, f := validLocalConfig(t)
+	c.Vendors = []VendorConfig{{ID: "acme", RequireSignedMetadata: true, TrustAnchorFiles: []string{f}, DeviceMetadataFile: f}}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "operator_id") {
+		t.Errorf("require_signed_metadata without operator_id: %v", err)
+	}
+	for _, id := range []string{"dev-casino", "BCLC.casino_12", "a"} {
+		c.OperatorID = id
+		if err := c.Validate(); err != nil {
+			t.Errorf("operator_id %q: %v", id, err)
+		}
+	}
+	for _, id := range []string{"-casino", ".x", "has space", "slash/x", strings.Repeat("a", 65)} {
+		c.OperatorID = id
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "operator_id") {
+			t.Errorf("operator_id %q: %v, want an error", id, err)
+		}
+	}
+	// operator_id alone (signed files verified if present) is fine.
+	c.OperatorID = "dev-casino"
+	c.Vendors[0].RequireSignedMetadata = false
+	if err := c.Validate(); err != nil {
+		t.Errorf("operator_id without required signatures: %v", err)
+	}
+}

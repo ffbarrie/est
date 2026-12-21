@@ -1,6 +1,19 @@
 package devices
 
-import "testing"
+import (
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 // FuzzParseMetadata: vendors are only semi-trusted, and their metadata
 // decides which machines may bootstrap. Whatever parses must be a clean
@@ -70,4 +83,93 @@ func FuzzParseMetadata(f *testing.F) {
 			}
 		}
 	})
+}
+
+// FuzzVerifySignedMetadata: a signed metadata file is attacker-reachable
+// (anyone who can write the file). Whatever VerifySignedMetadata accepts
+// must be a payload the vendor's signer actually signed — here, one of the
+// seeds — for this operator, with a sequence, from the document signer.
+func FuzzVerifySignedMetadata(f *testing.F) {
+	root, signer, key := fuzzSigner(f)
+	now := time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC)
+	x5c := []string{base64.StdEncoding.EncodeToString(signer.Raw)}
+	signed := map[string]bool{}
+	add := func(header, payload string) []byte {
+		b64 := base64.RawURLEncoding
+		h, p := b64.EncodeToString([]byte(header)), b64.EncodeToString([]byte(payload))
+		digest := sha256.Sum256([]byte(h + "." + p))
+		r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+		if err != nil {
+			f.Fatal(err)
+		}
+		sig := make([]byte, 64)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
+		ps := sha256.Sum256([]byte(payload))
+		signed[hex.EncodeToString(ps[:])] = true
+		data := []byte(`{"protected":"` + h + `","payload":"` + p + `","signature":"` + b64.EncodeToString(sig) + `"}`)
+		f.Add(data)
+		return data
+	}
+	hdr, _ := json.Marshal(map[string]any{"alg": "ES256", "typ": SignedMetadataType, "x5c": x5c})
+	valid := add(string(hdr), `{"operator":"dev-casino","sequence":3,"issued_at":"2027-06-01T00:00:00Z","devices":[{"serial_number":"AG-1","egm_id":"ACM_AG-1"}]}`)
+	if _, err := VerifySignedMetadata(valid, []*x509.Certificate{root}, "dev-casino", now); err != nil {
+		f.Fatalf("the valid seed doesn't verify, so the property would be vacuous: %v", err)
+	}
+	add(string(hdr), `{"operator":"dev-casino","sequence":4,"issued_at":"2027-06-02T00:00:00Z","devices":[]}`)
+	add(string(hdr), `{"operator":"other","sequence":4,"issued_at":"2027-06-02T00:00:00Z","devices":[]}`)
+	add(string(hdr), `{"operator":"dev-casino","sequence":0,"issued_at":"2027-06-02T00:00:00Z","devices":[]}`)
+	hdr384, _ := json.Marshal(map[string]any{"alg": "ES384", "x5c": x5c})
+	add(string(hdr384), `{"operator":"dev-casino","sequence":5,"issued_at":"2027-06-02T00:00:00Z","devices":[]}`)
+	f.Add([]byte(`{"protected":"","payload":"","signature":""}`))
+	f.Add([]byte(`{"devices":[]}`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		sm, err := VerifySignedMetadata(data, []*x509.Certificate{root}, "dev-casino", now)
+		if err != nil {
+			if sm != nil {
+				t.Fatal("result returned with an error")
+			}
+			return
+		}
+		if !signed[sm.Digest] {
+			t.Fatalf("accepted a payload the signer never signed: digest %s", sm.Digest)
+		}
+		if sm.Operator != "dev-casino" || sm.Sequence == 0 || sm.IssuedAt.IsZero() || sm.Devices == nil || !sm.Signer.Equal(signer) {
+			t.Fatalf("accepted %+v", sm)
+		}
+		if !isSigned(data) {
+			t.Fatal("accepted input that isSigned doesn't recognize, so the registry would read it as a plain list")
+		}
+	})
+}
+
+// fuzzSigner loads the fixed test signer in testdata/signer (fixed keys, so
+// saved crashers replay).
+func fuzzSigner(f *testing.F) (*x509.Certificate, *x509.Certificate, *ecdsa.PrivateKey) {
+	f.Helper()
+	load := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join("testdata", "signer", name))
+		if err != nil {
+			f.Fatal(err)
+		}
+		b, _ := pem.Decode(data)
+		if b == nil {
+			f.Fatalf("%s: no PEM", name)
+		}
+		return b.Bytes
+	}
+	root, err := x509.ParseCertificate(load("root.pem"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	signer, err := x509.ParseCertificate(load("signer.pem"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	k, err := x509.ParsePKCS8PrivateKey(load("signer.key"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	return root, signer, k.(*ecdsa.PrivateKey)
 }

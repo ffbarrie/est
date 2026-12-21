@@ -37,7 +37,7 @@ func TestFileRegistry_Lookup(t *testing.T) {
 	]}`)
 	writeFile(t, other, `{"devices": [{"serial_number": "OT-1", "egm_id": "OTH_OT-1"}]}`)
 
-	r, err := NewFileRegistry(map[string]Source{"acme": {acme, ProfileGSAG2S, "ACM"}, "other": {other, ProfileGSAG2S, "OTH"}})
+	r, err := NewFileRegistry(map[string]Source{"acme": {Path: acme, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}, "other": {Path: other, Profile: ProfileGSAG2S, ManufacturerID: "OTH"}})
 	if d, err := r.Lookup(context.Background(), "acme", "AG-000123"); err == nil {
 		if cn, ous := d.Identity(); cn != "ACM_AG-000123" || len(ous) != 1 || ous[0] != OUG2SEGM {
 			t.Errorf("GSA identity %q %v", cn, ous)
@@ -73,7 +73,7 @@ func TestFileRegistry_VendorFieldInFileRejected(t *testing.T) {
 	// to assert a different manufacturer inside its own metadata.
 	path := filepath.Join(t.TempDir(), "acme.json")
 	writeFile(t, path, `{"devices": [{"serial_number": "AG-1", "egm_id": "ACM_AG-1", "vendor": "other"}]}`)
-	if _, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}}); err == nil {
+	if _, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}}); err == nil {
 		t.Fatal("expected error for unknown field \"vendor\", got nil")
 	}
 }
@@ -84,9 +84,9 @@ func TestNewFileRegistry_ManufacturerIDs(t *testing.T) {
 	writeFile(t, a, `{"devices": []}`)
 	writeFile(t, b, `{"devices": []}`)
 	for name, src := range map[string]map[string]Source{
-		"invalid prefix": {"acme": {a, ProfileGSAG2S, "AC"}},
-		"lowercase":      {"acme": {a, ProfileGSAG2S, "acm"}},
-		"shared prefix":  {"acme": {a, ProfileGSAG2S, "ACM"}, "other": {b, ProfileGSAG2S, "ACM"}},
+		"invalid prefix": {"acme": {Path: a, Profile: ProfileGSAG2S, ManufacturerID: "AC"}},
+		"lowercase":      {"acme": {Path: a, Profile: ProfileGSAG2S, ManufacturerID: "acm"}},
+		"shared prefix":  {"acme": {Path: a, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}, "other": {Path: b, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}},
 	} {
 		if _, err := NewFileRegistry(src); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -121,7 +121,7 @@ func TestFileRegistry_GenericProfile(t *testing.T) {
 		t.Error("unknown profile accepted")
 	}
 	writeFile(t, path, `{"devices": [{"serial_number": "K-1", "egm_id": "ACM_1", "common_name": "x"}]}`)
-	if _, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}}); err == nil {
+	if _, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}}); err == nil {
 		t.Error("common_name accepted for a gsa-g2s vendor")
 	}
 }
@@ -228,13 +228,13 @@ func TestNewFileRegistry_Errors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "_")+".json")
 			writeFile(t, path, content)
-			if _, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}}); err == nil {
+			if _, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}}); err == nil {
 				t.Errorf("expected error, got nil")
 			}
 		})
 	}
 	t.Run("missing file", func(t *testing.T) {
-		if _, err := NewFileRegistry(map[string]Source{"acme": {filepath.Join(dir, "nope.json"), ProfileGSAG2S, "ACM"}}); err == nil {
+		if _, err := NewFileRegistry(map[string]Source{"acme": {Path: filepath.Join(dir, "nope.json"), Profile: ProfileGSAG2S, ManufacturerID: "ACM"}}); err == nil {
 			t.Error("expected error, got nil")
 		}
 	})
@@ -243,7 +243,7 @@ func TestNewFileRegistry_Errors(t *testing.T) {
 func TestFileRegistry_ReloadsOnChange(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "acme.json")
 	writeFile(t, path, `{"devices": [{"serial_number": "AG-1", "egm_id": "ACM_AG-1"}]}`)
-	r, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}})
+	r, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}})
 	if err != nil {
 		t.Fatalf("NewFileRegistry: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestFileRegistry_ReloadsOnChange(t *testing.T) {
 func TestFileRegistry_BadReloadKeepsPreviousRecords(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "acme.json")
 	writeFile(t, path, `{"devices": [{"serial_number": "AG-1", "egm_id": "ACM_AG-1"}]}`)
-	r, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}})
+	r, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}})
 	if err != nil {
 		t.Fatalf("NewFileRegistry: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestFileRegistry_BadReloadKeepsPreviousRecords(t *testing.T) {
 func TestFileRegistry_LookupReturnsCopy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "acme.json")
 	writeFile(t, path, `{"devices": [{"serial_number": "AG-1", "egm_id": "ACM_AG-1", "model": "M"}]}`)
-	r, err := NewFileRegistry(map[string]Source{"acme": {path, ProfileGSAG2S, "ACM"}})
+	r, err := NewFileRegistry(map[string]Source{"acme": {Path: path, Profile: ProfileGSAG2S, ManufacturerID: "ACM"}})
 	if err != nil {
 		t.Fatalf("NewFileRegistry: %v", err)
 	}

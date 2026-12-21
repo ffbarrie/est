@@ -112,6 +112,12 @@ type Store interface {
 	PutApprovalRequest(ctx context.Context, req ApprovalRequest) error
 	DeleteApprovalRequest(ctx context.Context, id string) error
 	ListApprovalRequests(ctx context.Context) ([]ApprovalRequest, error)
+
+	// MetadataSequence and SetMetadataSequence record the newest signed
+	// vendor metadata file accepted per vendor (devices.SequenceStore):
+	// its sequence and payload digest, never going back.
+	MetadataSequence(ctx context.Context, vendorID string) (seq uint64, digest string, err error)
+	SetMetadataSequence(ctx context.Context, vendorID string, seq uint64, digest string) error
 }
 
 // RevokedCertificate pairs a revoked certificate's serial number with its

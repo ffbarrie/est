@@ -17,7 +17,7 @@ import (
 // metadata registry from cfg.Vendors. Every anchor file and metadata file
 // must load, and no anchor may be shared between vendors or with
 // client_ca_files, or startup fails.
-func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, error) {
+func loadVendors(cfg *config.Config, seq devices.SequenceStore) (*estapi.VendorAnchors, devices.Registry, error) {
 	var operational []*x509.Certificate
 	for _, f := range cfg.ClientCAFiles {
 		certs, err := estapi.LoadPEMCertificates(f)
@@ -27,19 +27,10 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 		operational = append(operational, certs...)
 	}
 
-	anchors := make(map[string][]*x509.Certificate, len(cfg.Vendors))
-	metadataFiles := make(map[string]devices.Source, len(cfg.Vendors))
-	for _, v := range cfg.Vendors {
-		for _, f := range v.TrustAnchorFiles {
-			certs, err := estapi.LoadPEMCertificates(f)
-			if err != nil {
-				return nil, nil, err
-			}
-			anchors[v.ID] = append(anchors[v.ID], certs...)
-		}
-		metadataFiles[v.ID] = devices.Source{Path: v.DeviceMetadataFile, Profile: v.IdentityProfile, ManufacturerID: v.GSAManufacturerID}
+	anchors, metadataFiles, err := metadataSources(cfg, seq)
+	if err != nil {
+		return nil, nil, err
 	}
-
 	va, err := estapi.NewVendorAnchors(operational, anchors)
 	if err != nil {
 		return nil, nil, err
@@ -50,9 +41,31 @@ func loadVendors(cfg *config.Config) (*estapi.VendorAnchors, devices.Registry, e
 	}
 	for _, v := range cfg.Vendors {
 		slog.Info("vendor bootstrap trust enabled", "vendor", v.ID, "name", v.Name,
-			"anchors", len(anchors[v.ID]), "metadata", v.DeviceMetadataFile)
+			"anchors", len(anchors[v.ID]), "metadata", v.DeviceMetadataFile, "require_signed_metadata", v.RequireSignedMetadata)
 	}
 	return va, reg, nil
+}
+
+// metadataSources loads each vendor's trust anchors and describes its
+// metadata file for devices.NewFileRegistry. seq records signed files'
+// sequences; nil for read-only use (no rollback check).
+func metadataSources(cfg *config.Config, seq devices.SequenceStore) (map[string][]*x509.Certificate, map[string]devices.Source, error) {
+	anchors := make(map[string][]*x509.Certificate, len(cfg.Vendors))
+	sources := make(map[string]devices.Source, len(cfg.Vendors))
+	for _, v := range cfg.Vendors {
+		for _, f := range v.TrustAnchorFiles {
+			certs, err := estapi.LoadPEMCertificates(f)
+			if err != nil {
+				return nil, nil, err
+			}
+			anchors[v.ID] = append(anchors[v.ID], certs...)
+		}
+		sources[v.ID] = devices.Source{
+			Path: v.DeviceMetadataFile, Profile: v.IdentityProfile, ManufacturerID: v.GSAManufacturerID,
+			Anchors: anchors[v.ID], RequireSigned: v.RequireSignedMetadata, Operator: cfg.OperatorID, Sequences: seq,
+		}
+	}
+	return anchors, sources, nil
 }
 
 // usesGSA reports whether any vendor's devices are GSA G2S EGMs.

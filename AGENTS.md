@@ -39,7 +39,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 
 ```
 cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status]
-cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
+cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
 internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
@@ -48,11 +48,11 @@ internal/ca/ejbca/      CABackend impl calling EJBCA's REST API over HTTPS (see 
 internal/pkcs7/         degenerate PKCS#7 SignedData encode/decode (cryptobyte)
 internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
-internal/devices/       Registry interface + FileRegistry (vendor device metadata)
+internal/devices/       Registry interface + FileRegistry (vendor device metadata, plain or signed JWS)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
-internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (operator metadata files)
+internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (signed operator metadata files)
 internal/estclient/     simulated EST client (Device): SecureElement, factory/ + operator/ storage, commissioning,
                         enrollment, renewal, rollover, RAM clear; identity via Profile (GenericProfile)
 internal/estclient/cli/ the shared command line (factory-csr ... status) for cmd/egm and cmd/device
@@ -281,10 +281,25 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   chain presented on that connection would no longer verify against the roots kept (`TrustUpdate`,
   `Renewal.DroppedAnchors`; property-checked in `FuzzFindNewAnchors`).
 - **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
-  own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
+  own copy of the `{"devices": [...]}` shape (no vendor field) and of the signed form rather than importing
   `internal/devices`; the file format is the contract. Only issued serials ship, a serial
   is at one operator at a time (ledger `<pki>/shipments.json`; transfer = `unship` then
   `ship`), and files are replaced atomically because estd hot-reloads them.
+- **Signed vendor metadata** (`internal/devices/signed.go`, `internal/vendorpki/metasign.go`). A metadata file is
+  either the plain `{"devices": ...}` or a flattened-JSON JWS (told apart by a `payload` member) whose payload is
+  `{operator, sequence, issued_at, devices}`. `VerifySignedMetadata` (pure, fuzzed as `FuzzVerifySignedMetadata`
+  with the fixed signer in `internal/devices/testdata/signer`, property: only payloads the signer signed are accepted)
+  requires the `x5c` leaf to chain to the vendor's trust anchors at `now`, carry `id-kp-documentSigning` (RFC 9336) and
+  `digitalSignature`, not be a CA, and have **no TLS EKU** — the vendor root also anchors factory certificates, so this
+  is what stops a device key from signing a list; `alg` must fit the key (ES256/384/512 per curve, RS256/PS256 ≥ 2048);
+  strict JSON everywhere (no unknown members, no unprotected `header`, no `crit`). The registry (`vendorFile.load`)
+  then checks the operator (`operator_id`), refuses a sequence below the one recorded, or equal with another payload
+  digest (`ErrMetadataRollback`), applies the device rules (`checkDevices`, shared with plain files), and only then
+  records the sequence (`devices.SequenceStore`, implemented by `store.FileStore`, never lowered); a refused file keeps
+  the previous list. `require_signed_metadata` refuses plain files; a signed file is verified even without it. Read-only
+  tools (`estd revoke`) pass no SequenceStore. The vendor's signer is ECDSA P-256 under the root (`vendorca init`
+  creates it, `metadata-signer -renew` replaces it), and `ship`/`unship` sign with `max(ledger, file) + 1` per operator
+  (`<pki>/metadata-sequences.json`), refusing to write into another operator's signed file.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

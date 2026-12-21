@@ -20,12 +20,14 @@
     "ocsp_signature_algorithm": "sha1"
   },
 
+  "operator_id": "dev-casino",
   "vendors": [
     {
       "id": "acme",
       "name": "Acme Gaming",
       "identity_profile": "gsa-g2s",
       "gsa_manufacturer_id": "ACM",
+      "require_signed_metadata": true,
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
     }
