@@ -210,6 +210,7 @@ func FuzzFindNewAnchors(f *testing.F) {
 	f.Add(b64(certsOnly(next.cert, linkCert(f, next, attacker), attacker.cert)))
 	f.Add(b64(certsOnly(next.cert, renamedLink(f, next, old, "Other"))))
 	f.Add(b64(certsOnly(old.cert)))
+	f.Add(b64(certsOnly(next.cert)))
 	f.Add([]byte("~"))
 	anchors := []*x509.Certificate{old.cert}
 
@@ -218,7 +219,27 @@ func FuzzFindNewAnchors(f *testing.F) {
 		if err != nil {
 			return
 		}
-		for _, root := range findNewAnchors(certs, anchors, time.Now()) {
+		now := time.Now()
+		// Retirement: whatever /cacerts offers, the machine keeps at least
+		// one root, drops only roots it had, and when it drops any, keeps
+		// one that is offered and valid.
+		mine := []*x509.Certificate{old.cert, next.cert}
+		keep, drop := retiredAnchors(mine, certs, nil, nil, now)
+		if len(keep) == 0 || len(keep)+len(drop) != len(mine) {
+			t.Fatalf("kept %d, dropped %d of %d roots", len(keep), len(drop), len(mine))
+		}
+		if len(drop) > 0 {
+			offeredValid := false
+			for _, k := range keep {
+				for _, c := range certs {
+					offeredValid = offeredValid || (c.Equal(k) && validAt(k, now))
+				}
+			}
+			if !offeredValid {
+				t.Fatal("dropped roots without keeping one that /cacerts offers")
+			}
+		}
+		for _, root := range findNewAnchors(certs, anchors, now) {
 			if !root.IsCA || !isSelfSigned(root) || root.Equal(old.cert) {
 				t.Fatalf("adopted %s: not a new self-signed CA", root.Subject)
 			}

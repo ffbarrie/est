@@ -261,3 +261,42 @@ func TestFileStore_ListRevocations(t *testing.T) {
 		t.Errorf("ListRevocations = %+v", got)
 	}
 }
+
+// TestFileStore_ListCertificates: every stored certificate, nothing else
+// (CSRs, metadata, revocation records, stray files).
+func TestFileStore_ListCertificates(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fs.ListCertificates(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty store: %v %v", got, err)
+	}
+	want := map[int64]bool{}
+	for _, n := range []int64{7, 0x1234, 99999} {
+		c := genTestCert(t, n)
+		if err := fs.PutCertificate(ctx, c.SerialNumber, c.Raw, Metadata{}); err != nil {
+			t.Fatal(err)
+		}
+		want[n] = true
+	}
+	fs.PutCSR(ctx, big.NewInt(5), []byte("csr"), Metadata{})
+	fs.Revoke(ctx, big.NewInt(7), Revocation{RevokedAt: time.Now()})
+	os.WriteFile(filepath.Join(fs.dir, "certs", ".tmp-123.der"), []byte("junk"), 0o600)
+	os.WriteFile(filepath.Join(fs.dir, "certs", "notes.txt"), []byte("junk"), 0o600)
+	os.WriteFile(filepath.Join(fs.dir, "certs", "garbage.der"), []byte("junk"), 0o600) // not a hex serial
+
+	got, err := fs.ListCertificates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d certificates, want %d", len(got), len(want))
+	}
+	for _, c := range got {
+		if !want[c.SerialNumber.Int64()] {
+			t.Errorf("unexpected certificate %v", c.SerialNumber)
+		}
+	}
+}

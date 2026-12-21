@@ -52,8 +52,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   backend and a `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a
   separate plain-HTTP listener, so G2S hosts and other relying parties see them too. See
   [Publishing revocations](#publishing-revocations-crl-and-ocsp).
-- **Root CA key rollover** (RFC 7030 §4.1.3): prepare and cutover phases, with link certificates served from
-  `/cacerts` and machines adopting the new root automatically. Retiring the old root is future work. See
+- **Root CA key rollover** (RFC 7030 §4.1.3): prepare, cutover and retirement, with link certificates served from
+  `/cacerts`, machines adopting the new root and later dropping the old one automatically, and estd refusing to retire
+  the old root while a machine still depends on it. See
   [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update).
 - **Device side:** `egm` implements the whole client lifecycle — commissioning (`/cacerts` with fingerprint
   confirmation), bootstrap with its factory certificate, renewal with a new key each time, RAM clear, and root
@@ -656,17 +657,20 @@ practical. RFC 7030 §4.1.3 lets `/cacerts` carry the change instead, with four 
 | NewWithOld | new root | current root | a machine trusting the current root learn the new one |
 | OldWithNew | current root | new root | a machine trusting only the new root validate old certificates |
 
-It runs in two phases. estd tells them apart by which root `ca_cert_file` names, so moving between them is a config
-change, not a new mode:
+It runs in two phases, then the old root is retired. estd tells the phases apart by which root `ca_cert_file` names,
+so moving between them is a config change, not a new mode:
 
 1. **Prepare** (`ca_cert_file` = the old root): estd still issues with the old key and serves the new root and both
    links. Machines adopt the new root.
 2. **Cutover** (`ca_cert_file` = the new root): estd issues with the new key and serves the new root, the old root
    and both links (RFC 7030 §4.1.3 recommends keeping the old root in `/cacerts`). Machines that hadn't adopted the
    new root yet still can, and revocations stay published for both roots.
+3. **Retirement** (no `ca_rollover`): once no certificate the old root issued is still in use, the operator removes
+   the rollover config and the old root. estd serves only the new root; machines stop trusting the old one.
 
 ```bash
 estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2"] [-years 20] [-ca-key ...]
+estd rollover status -config config.json               # after cutover: can the old root be retired yet?
 ```
 
 - Creates `new-ca.key` (mode 0600; it becomes the operator root at cutover) and `new-ca.crt`, `new-with-old.crt`,
@@ -718,14 +722,39 @@ estd rollover -config config.json -out ./rollover      # [-cn "Casino Root CA G2
   - Revocations reach the CA that issued the certificate: with openssl, pre-cutover certificates are revoked in the
     old openssl CA, the rest in the new one. A CA never records a certificate it didn't issue.
 
+- **Retirement**, once no machine depends on the old root any more:
+  - **`estd rollover status -config config.json`** says whether that's the case. It lists every certificate the old
+    root issued that is still in use — unexpired, unrevoked, and the machine's newest certificate (one a renewal
+    superseded doesn't count) — by machine, with expiry dates, and when the last one expires; machines renew from the
+    new root at their next `egm reenroll`. It also checks that estd's own TLS
+    certificate verifies through the new root: machines drop the old root once `/cacerts` stops serving it, and would
+    then be locked out of an estd still presenting an old-root certificate. When both are fine, it prints "Ready to
+    retire the old root" and the steps below.
+  - remove the `ca_rollover` block, remove the old root from `client_ca_files`, and restart estd. Optionally drop
+    `new-with-old.crt` from `server_cert_file`, and stop publishing the old root's fingerprint.
+  - **estd refuses to start** if that would strand a machine: if any certificate it issued that is still in use (as
+    above) no longer verifies against `client_ca_files`, its machine could never authenticate to renew it. Wait for those
+    certificates to renew or expire, or revoke them (`estd revoke`), first. The same check runs on every start, so it
+    also catches a `client_ca_files` edited by mistake.
+  - Revocation publishing then covers the new root alone: `/crl` becomes its CRL, which certificates issued after
+    cutover also find at `/crl/<id>`. A relying party that still trusts the old root gets no CRL for it and
+    `unauthorized` from OCSP, so it fails closed; drop the old root there too.
+
 On the machines:
 
 - **`egm reenroll`** checks `/cacerts` first, over a connection authenticated with the roots it already trusts, and
   **adopts** a new root only if a link certificate signed by one of them carries that root's exact subject and key
   (NewWithOld). No technician involved. A failed check is a warning; it never blocks the renewal.
 - **`egm cacerts-update -dir <machine>`** does the same check on its own (for machines that aren't due for renewal).
-- Adopted roots are **added** to `operator/trust-anchor.pem`, after the one confirmed at commissioning; nothing is
-  replaced or removed. `egm status` lists them.
+- Adopted roots are **added** to `operator/trust-anchor.pem`, after the one confirmed at commissioning. `egm status`
+  lists them.
+- **Retired roots are dropped** by the same check (`egm reenroll`, `egm cacerts-update`): a root that the
+  authenticated `/cacerts` no longer offers, or that has expired, is removed from `operator/trust-anchor.pem`. Two
+  guards: a machine never drops the root that issued its own current certificate while both are valid; it never drops
+  anything unless a root it trusts is still offered and valid — a machine that slept through the whole rollover keeps
+  the old root rather than end up trusting nothing (it needs re-commissioning with the new root's fingerprint); and it
+  never drops a root the server's own TLS certificate still needs, so an operator who retires the old root before
+  reissuing estd's certificate doesn't lock the fleet out.
 - A machine **commissioned during the prepare phase** confirms the published fingerprint as usual and also trusts the
   other root if the confirmed one vouches for it. So does one **commissioned after cutover**, which confirms the
   new root (the fingerprint published from then on) and also trusts the old one until it's retired.
@@ -776,10 +805,6 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
 
 ## Future work
 
-- **Retiring the old root after a rollover.** [Prepare, cutover and old-root revocation publishing](#root-ca-key-rollover-estd-rollover-egm-cacerts-update)
-  are done. Next: retiring the old root once its last certificate has expired — dropping it from
-  `client_ca_files` and `/cacerts`, and machines dropping it from their anchors when `/cacerts` stops offering it or
-  it expires.
 - **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.

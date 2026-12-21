@@ -150,8 +150,8 @@ func TestReenroll_AdoptsRolloverRoot(t *testing.T) {
 	if err != nil || len(res.AdoptedAnchors) != 0 {
 		t.Fatalf("second renewal: adopted %d, err %v", len(res.AdoptedAnchors), err)
 	}
-	if adopted, err := m.UpdateOperatorTrust(context.Background(), ""); err != nil || len(adopted) != 0 {
-		t.Fatalf("UpdateOperatorTrust after adoption: %d, %v", len(adopted), err)
+	if up, err := m.UpdateOperatorTrust(context.Background(), ""); err != nil || len(up.Adopted) != 0 {
+		t.Fatalf("UpdateOperatorTrust after adoption: %v, %v", up, err)
 	}
 }
 
@@ -165,9 +165,9 @@ func TestUpdateOperatorTrust_RefusesUnlinkedRoot(t *testing.T) {
 	est.extraCACerts = []*x509.Certificate{impostor.cert, linkCert(t, impostor, attacker), attacker.cert}
 	est.mu.Unlock()
 
-	adopted, err := m.UpdateOperatorTrust(context.Background(), "")
-	if err != nil || len(adopted) != 0 {
-		t.Fatalf("adopted %d, err %v", len(adopted), err)
+	up, err := m.UpdateOperatorTrust(context.Background(), "")
+	if err != nil || len(up.Adopted) != 0 {
+		t.Fatalf("adopted %v, err %v", up, err)
 	}
 	if anchors, _ := m.OperatorTrustAnchors(); len(anchors) != 1 {
 		t.Fatalf("anchors changed: %d", len(anchors))
@@ -308,8 +308,8 @@ func TestCutover_MachineThatAdopted(t *testing.T) {
 	est.mu.Lock()
 	est.extraCACerts = []*x509.Certificate{next.cert, linkCert(t, next, est.op), linkCert(t, est.op, next)}
 	est.mu.Unlock()
-	if adopted, err := m.UpdateOperatorTrust(context.Background(), ""); err != nil || len(adopted) != 1 {
-		t.Fatalf("prepare phase: adopted %d, %v", len(adopted), err)
+	if up, err := m.UpdateOperatorTrust(context.Background(), ""); err != nil || len(up.Adopted) != 1 {
+		t.Fatalf("prepare phase: %v, %v", up, err)
 	}
 
 	est.cutover(t, next, false)

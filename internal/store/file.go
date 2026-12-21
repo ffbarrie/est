@@ -274,4 +274,35 @@ func (s *FileStore) ListRevocations(ctx context.Context) ([]RevokedCertificate, 
 	return out, nil
 }
 
+// ListCertificates implements Store.
+func (s *FileStore) ListCertificates(ctx context.Context) ([]*x509.Certificate, error) {
+	entries, err := os.ReadDir(filepath.Join(s.dir, "certs"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list certificates: %w", err)
+	}
+	var out []*x509.Certificate
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".der") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		serial, ok := new(big.Int).SetString(strings.TrimSuffix(name, ".der"), 16)
+		if !ok {
+			continue // temp files and strays
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cert, err := s.GetCertificate(ctx, serial)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cert)
+	}
+	return out, nil
+}
+
 var _ Store = (*FileStore)(nil)

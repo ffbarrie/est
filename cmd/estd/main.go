@@ -63,6 +63,11 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
+	// Retiring a rolled-over root too early would leave machines with
+	// certificates they can never renew.
+	if err := checkNotStranding(context.Background(), cfg, fileStore, cas.caCert); err != nil {
+		return err
+	}
 
 	// Vendor trust anchors join the operational ones in the single TLS
 	// ClientCAs pool; srv.Vendors then scopes them to bootstrap enrollment.

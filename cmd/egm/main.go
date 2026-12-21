@@ -24,7 +24,7 @@
 // Lifecycle:
 //
 //	egm reenroll       -dir <machine> [-server <url>]   renewal (RFC 7030 §4.2.2), rekeying
-//	egm cacerts-update -dir <machine> [-server <url>]   adopt a new operator root (rollover, RFC 7030 §4.1.3)
+//	egm cacerts-update -dir <machine> [-server <url>]   adopt a new operator root, drop a retired one (rollover, RFC 7030 §4.1.3)
 //	egm ram-clear      -dir <machine> [-yes]            back to factory state
 //
 // reenroll checks for a root rollover first, as cacerts-update does.
@@ -43,6 +43,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ffbarrie/est/internal/egm"
 )
@@ -60,7 +61,7 @@ Commands:
   enroll           bootstrap-enroll with the factory identity: get the operator certificate
   reenroll         renew the operator certificate (new key), authenticating with the current one;
                    adopts a new operator root first if one is being rolled out
-  cacerts-update   adopt a new operator root vouched for by the current one (root rollover)
+  cacerts-update   adopt a new operator root vouched for by the current one, drop a retired one (root rollover)
   ram-clear        simulate a RAM clear: erase all operator state, keep the factory identity
   status           show the machine's identities
 
@@ -371,7 +372,7 @@ func runReenroll(args []string, stdout, stderr io.Writer) int {
 	m := egm.Open(*dir)
 	res, err := m.Reenroll(context.Background(), *server)
 	if res != nil {
-		reportTrustUpdate(stdout, stderr, "egm reenroll", res.AdoptedAnchors, res.TrustUpdateErr)
+		reportTrustUpdate(stdout, stderr, "egm reenroll", res.AdoptedAnchors, res.DroppedAnchors, res.TrustUpdateErr)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "egm reenroll:", err)
@@ -391,12 +392,19 @@ func runReenroll(args []string, stdout, stderr io.Writer) int {
 // reportTrustUpdate prints the outcome of the rollover check that runs
 // before a renewal. A failed check is a warning, not an error: renewal
 // doesn't depend on it, and the next renewal tries again.
-func reportTrustUpdate(stdout, stderr io.Writer, cmd string, adopted []*x509.Certificate, err error) {
+func reportTrustUpdate(stdout, stderr io.Writer, cmd string, adopted, dropped []*x509.Certificate, err error) {
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: warning: could not check for a new operator root: %v\n", cmd, err)
+		fmt.Fprintf(stderr, "%s: warning: could not check the operator roots: %v\n", cmd, err)
 	}
 	for _, a := range adopted {
 		fmt.Fprintf(stdout, "Adopted new operator root (vouched for by the current one): %s\n  SHA-256: %s\n", a.Subject, egm.Fingerprint(a))
+	}
+	for _, d := range dropped {
+		why := "retired by the operator"
+		if time.Now().After(d.NotAfter) {
+			why = "expired"
+		}
+		fmt.Fprintf(stdout, "No longer trusting operator root (%s): %s\n  SHA-256: %s\n", why, d.Subject, egm.Fingerprint(d))
 	}
 }
 
@@ -413,16 +421,16 @@ func runCACertsUpdate(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	adopted, err := egm.Open(*dir).UpdateOperatorTrust(context.Background(), *server)
+	up, err := egm.Open(*dir).UpdateOperatorTrust(context.Background(), *server)
 	if err != nil {
 		fmt.Fprintln(stderr, "egm cacerts-update:", err)
 		return 1
 	}
-	if len(adopted) == 0 {
-		fmt.Fprintln(stdout, "No new operator root: nothing to adopt.")
+	if len(up.Adopted) == 0 && len(up.Dropped) == 0 {
+		fmt.Fprintln(stdout, "Operator roots unchanged: nothing to adopt or retire.")
 		return 0
 	}
-	reportTrustUpdate(stdout, stderr, "egm cacerts-update", adopted, nil)
+	reportTrustUpdate(stdout, stderr, "egm cacerts-update", up.Adopted, up.Dropped, nil)
 	return 0
 }
 

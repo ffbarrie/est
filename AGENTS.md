@@ -38,7 +38,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, rollover
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, rollover [status]
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship) — not part of estd
 cmd/egm/                simulated slot machine CLI (factory-csr, factory-install, cacerts, cacerts-update, enroll, reenroll, ram-clear, status) — not part of estd
 internal/ca/            CABackend interface (+ optional Revoker, CRLGenerator) + LocalCA (crypto/x509-based signer)
@@ -243,12 +243,23 @@ internal/egm/           simulated slot machine: SecureElement, factory/ + operat
   certificates point there), `/crl/<CAID>` = the new root's (the local CA's CDP after cutover), OCSP
   routed by the CertID's issuer. Every `Service` covers only its own CA's certificates (CRL entries and
   "revoked" answers are filtered by issuer), and the openssl backend never revokes a certificate it
-  didn't issue. Retiring the old root is future work. On the machine,
+  didn't issue. **Retirement** is removing `ca_rollover` and the old root from `client_ca_files`;
+  `estd rollover status` (`cmd/estd/retire.go`) lists the old root's certificates still in use
+  (in use, not verifiable through the new root alone) and checks estd's TLS
+  certificate verifies through the new root (`serverVerifiesTo`), and on every start
+  `checkNotStranding` refuses if any certificate in the store still in use (`findStranded`:
+  unexpired, unrevoked, and for a device its newest via `CertificatesForDevice` — renewal
+  doesn't revoke the superseded one) no longer verifies for client auth against
+  `client_ca_files` (`Store.ListCertificates`; no override: revoke or wait). On the machine,
   `egm.findNewAnchors` is the only way a root is added after commissioning: a self-signed CA whose
   exact subject and key are certified by a link signed by an already trusted anchor, all valid now.
   `UpdateOperatorTrust` fetches `/cacerts` authenticated with the current anchors; `Reenroll` runs it
   first and never fails because of it. Anchors live in `operator/trust-anchor.pem` as a bundle, the
-  commissioned one first; adoption appends, nothing removes yet.
+  commissioned one first; adoption appends, and `retiredAnchors` drops a root the authenticated
+  `/cacerts` no longer offers or that expired — never the valid issuer of the machine's valid current
+  certificate, nothing at all unless an offered, valid root remains, and nothing if the server
+  chain presented on that connection would no longer verify against the roots kept (`TrustUpdate`,
+  `Renewal.DroppedAnchors`; property-checked in `FuzzFindNewAnchors`).
 - **Shipping writes estd's metadata format without importing estd.** `vendorpki` keeps its
   own copy of the `{"devices": [...]}` shape (no vendor field) rather than importing
   `internal/devices`; the file format is the contract. Only issued serials ship, a serial
