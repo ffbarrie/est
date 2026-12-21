@@ -213,7 +213,7 @@ func (m *Device) UpdateOperatorTrust(ctx context.Context, serverURL string) (*Tr
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := m.now()
 	up := &TrustUpdate{Adopted: findNewAnchors(certs, anchors, now)}
 	var keep []*x509.Certificate
 	keep, up.Dropped = retiredAnchors(append(anchors, up.Adopted...), certs, current, serverChain, now)

@@ -63,6 +63,11 @@ type Server struct {
 	// rebuilt at once instead of at its next scheduled look at the store.
 	OnRevoke func()
 
+	// Clock, if set, is the server's clock for checking client
+	// certificates (the development build's fake clock; estd puts it in
+	// its TLS configuration through Now). nil: time.Now.
+	Clock func() time.Time
+
 	// CATimeout bounds each call to the CA backend (issuing, revoking);
 	// zero means DefaultCATimeout. A backend that doesn't answer in time
 	// gets the client a 503 with Retry-After instead of a hung request.
@@ -98,4 +103,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /.well-known/est/simplereenroll", s.handleSimpleReenroll)
 	mux.HandleFunc("GET /.well-known/est/csrattrs", s.handleCSRAttrs)
 	return s.traced(s.faulted(mux))
+}
+
+// Now is the server's time: Clock, or the real time.
+func (s *Server) Now() time.Time {
+	if s.Clock != nil {
+		return s.Clock()
+	}
+	return time.Now()
 }

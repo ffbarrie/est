@@ -70,6 +70,9 @@
   form.rule input, form.rule select { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
   form.rule .actions { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
   h2.next { margin-top: 32px; }
+  .clockbox .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; }
+  .clockbox input { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; width: 130px; }
+  .clocknow { font-size: 15px; font-variant-numeric: tabular-nums; margin-top: 10px; }
   .devrow { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--rule); max-width: 900px; }
   .rulerow { display: grid; grid-template-columns: 50px 1fr auto; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--rule); max-width: 900px; }
   .err { color: var(--fail); }
@@ -85,6 +88,7 @@
   <button id="tab-log">Server log</button>
   <button id="tab-dev" hidden>Development</button>
   <span id="devbadge" class="devbadge" hidden>DEVELOPMENT BUILD</span>
+  <span id="clockbadge" class="devbadge" hidden></span>
   <button id="pause">Pause</button>
   <button id="clear">Clear</button>
 </header>
@@ -183,6 +187,42 @@
   }
   const devCall = (method, path, body) => devFetch(method, 'dev/faults' + path, body);
 
+  // Fake clock (development build only): dev/clock. The offset is kept
+  // here; the time shown runs on from it.
+  let clockOffsetMS = 0, clockOffset = '0', clockNote = '', clockBox = null;
+  function clockText() {
+    const t = new Date(Date.now() + clockOffsetMS).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    return clockOffset === '0' ? `${t} (the real time)` : `${t} (offset ${clockOffset})`;
+  }
+  function clockShow(st) {
+    clockOffsetMS = new Date(st.now) - new Date(st.real);
+    clockOffset = st.offset;
+    const badge = document.getElementById('clockbadge');
+    badge.hidden = clockOffset === '0';
+    badge.textContent = `CLOCK ${clockOffset.startsWith('-') ? '' : '+'}${clockOffset}`;
+    drawClock();
+  }
+  async function clockRefresh() {
+    try { clockShow(await devFetch('GET', 'dev/clock')); } catch (e) { clockNote = e.message; drawClock(); }
+  }
+  async function clockSet(body) {
+    try { clockShow(await devFetch('POST', 'dev/clock', body)); clockNote = ''; } catch (e) { clockNote = e.message; }
+    drawClock();
+  }
+  function drawClock() {
+    if (!clockBox || view !== 'dev') return;
+    const input = el('input', {placeholder: 'e.g. 400d, 25h, -1d'});
+    clockBox.replaceChildren(
+      el('div', {class: 'clocknow', id: 'clocknow'}, clockText()),
+      el('div', {class: 'actions'},
+        ...['1h', '1d', '30d', '365d'].map(d => el('button', {onclick: () => clockSet({advance: d})}, '+' + d)),
+        input,
+        el('button', {onclick: () => input.value.trim() && clockSet({advance: input.value.trim()})}, 'Advance'),
+        el('button', {onclick: () => clockSet({offset: '0'})}, 'Real time'),
+        el('span', {class: 'err'}, clockNote)));
+  }
+  setInterval(() => { const n = document.getElementById('clocknow'); if (n) n.textContent = clockText(); }, 1000);
+
   // Device reset (development build only): dev/devices and dev/reset.
   let devDevices = [], devUnsupported = '', resetNote = '', devicesBox = null;
   async function devicesRefresh() {
@@ -273,7 +313,11 @@
         el('button', {type: 'button', onclick: async () => { try { await devCall('DELETE', ''); devError = ''; } catch (e) { devError = e.message; } devRefresh(); }}, 'Remove all'), msg));
     rulesBox = el('div', {});
     devicesBox = el('div', {});
-    detail.replaceChildren(el('h2', {}, 'Forced failures'),
+    clockBox = el('div', {class: 'clockbox'});
+    detail.replaceChildren(el('h2', {}, 'Clock'),
+      el('div', {class: 'sub'}, 'estd\'s clock runs on from an offset you move: client certificates are checked, and issued certificates dated, at its time. Each request\'s trace shows the clock while it isn\'t the real time. Machines have their own clock (egm -clock).'),
+      clockBox,
+      el('h2', {class: 'next'}, 'Forced failures'),
       el('div', {class: 'sub'}, 'Development build only. Matching requests are answered as told instead of handled; each shows as a "forced failure" step. Rules are kept in memory until removed or estd restarts.'),
       form, rulesBox,
       el('h2', {class: 'next'}, 'Reset a device'),
@@ -282,6 +326,7 @@
     show();
     drawRules();
     drawDevices();
+    drawClock();
   }
 
   function renderDetail() {
@@ -350,6 +395,7 @@
       apply(e);
       if (e.type === 'step' && e.step === 'forced failure' && view === 'dev') devRefresh();
       if (e.type === 'response' && view === 'dev') devicesRefresh();
+      if (e.type === 'log' && e.detail && e.detail.startsWith("estd's clock")) clockRefresh();
       if (selected === null && e.type === 'request') selected = e.request;
       schedule();
     };
@@ -359,12 +405,12 @@
   const pick = (name, v) => () => {
     view = v;
     for (const t of tabs) document.getElementById('tab-' + t).classList.toggle('on', t === name);
-    if (v === 'dev') { renderDev(); devRefresh(); devicesRefresh(); } else { rulesBox = devicesBox = null; render(); }
+    if (v === 'dev') { renderDev(); devRefresh(); devicesRefresh(); clockRefresh(); } else { rulesBox = devicesBox = clockBox = null; render(); }
   };
   document.getElementById('tab-req').onclick = pick('req', 'requests');
   document.getElementById('tab-log').onclick = pick('log', 'log');
   document.getElementById('tab-dev').onclick = pick('dev', 'dev');
-  fetch('dev/faults').then(r => { if (r.ok) { document.getElementById('tab-dev').hidden = false; document.getElementById('devbadge').hidden = false; } }).catch(() => {});
+  fetch('dev/faults').then(r => { if (r.ok) { document.getElementById('tab-dev').hidden = false; document.getElementById('devbadge').hidden = false; clockRefresh(); } }).catch(() => {});
   document.getElementById('pause').onclick = (ev) => {
     paused = !paused; ev.target.textContent = paused ? 'Resume' : 'Pause'; ev.target.classList.toggle('on', paused);
     if (!paused) { pending.splice(0).forEach(apply); render(); }

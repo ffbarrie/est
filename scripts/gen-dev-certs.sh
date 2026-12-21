@@ -271,7 +271,7 @@ echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop -config /etc/estd/config-openssl.json"
 echo
-echo "To force failures or reset devices (README), build the development image and run it in"
+echo "To force failures, reset devices or move the clock (README), build the development image and run it in"
 echo "place of ghcr.io/ffbarrie/est:develop:"
 echo
 echo "  docker build --build-arg BUILD_TAGS=estddev -t estd:dev ."

@@ -342,6 +342,36 @@ egm ram-clear -dir machines/AG-000123 -yes    # then commission and enroll the m
 The **Development** tab of the page lists the same devices with a **Reset** button, which shows what will go and asks
 first. This can't be undone, and estd's log records each reset.
 
+## Moving the clock (development build only)
+
+To try certificate expiry and renewal without waiting a year, a development build's clock can be moved. It keeps
+running, shifted from the real time by an offset: client certificates are checked at its time (so an expired one fails
+the TLS handshake, and estd's log says why), and the certificates estd issues are dated by it, with the local and the
+openssl backend (`openssl ca -startdate/-enddate`, for the config's `default_days`). Approvals, CRLs and vendor
+metadata keep the real time. Each request's trace shows a `clock` step while the clock is moved, and the page shows
+it in the header. The offset is in memory only: a restart is back at the real time.
+
+```sh
+estd clock                       # show it
+estd clock -advance 400d         # 400 days ahead (also 25h, 1d12h, -90m)
+estd clock -offset 700d          # set the offset
+estd clock -reset                # the real time again
+```
+
+The **Development** tab has the same controls. A machine has its own clock: `egm -clock OFFSET <command>` runs every
+certificate check of that command at the real time plus OFFSET, and `egm -clock 400d status` marks certificates
+EXPIRED or NOT YET VALID at that time. Moving one clock and not the other shows clock skew, e.g. a machine at the real
+time refuses a certificate estd dated 400 days ahead. For example, a certificate that expires before it is renewed:
+
+```sh
+estd clock -advance 400d                                   # past the 365-day certificate
+egm reenroll -dir machines/AG-000123                       # refused: tls: expired certificate
+egm -clock 400d status -dir machines/AG-000123             # operator identity ... (EXPIRED)
+egm ram-clear -dir machines/AG-000123 -yes                 # recover: bootstrap again with the factory identity
+egm -clock 400d cacerts -dir machines/AG-000123 -server https://localhost:8443 -fingerprint <sha256>
+egm -clock 400d enroll -dir machines/AG-000123
+```
+
 ## Vendor bootstrap (factory certificates)
 
 Devices such as slot machines can arrive with a **factory certificate** (an IDevID, per IEEE 802.1AR) issued by
