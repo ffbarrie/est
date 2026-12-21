@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ffbarrie/est/internal/devices"
+	"github.com/ffbarrie/est/internal/observe"
 )
 
 // writeVendorCRL writes acme's CRL file, revoking serials.
@@ -48,6 +49,8 @@ type crlRegistry struct {
 	crl *devices.FileRegistry
 }
 
+func (c *crlRegistry) HasFactoryCRL(vendorID string) bool { return c.crl.HasFactoryCRL(vendorID) }
+
 func (c *crlRegistry) CheckFactoryChains(ctx context.Context, vendorID string, chains [][]*x509.Certificate) (*devices.FactoryRevocation, error) {
 	return c.crl.CheckFactoryChains(ctx, vendorID, chains)
 }
@@ -55,10 +58,21 @@ func (c *crlRegistry) CheckFactoryChains(ctx context.Context, vendorID string, c
 func TestBootstrap_FactoryCRL(t *testing.T) {
 	crlPath := filepath.Join(t.TempDir(), "acme-crl.pem")
 	wrapped := &crlRegistry{}
+	hub := observe.NewHub(1000)
 	f := newVendorTestServerFull(t, true, nil, nil, func(s *Server) {
 		wrapped.Registry = s.Devices
 		s.Devices = wrapped
+		s.Observe = hub
 	})
+	crlStep := func() string {
+		_, steps, _ := lastRequest(t, hub)
+		for _, s := range steps {
+			if strings.HasPrefix(s, "factory CRL:") {
+				return s
+			}
+		}
+		return ""
+	}
 	writeVendorCRL(t, crlPath, f.acme, 1)
 	reg, err := devices.NewFileRegistry(map[string]devices.Source{
 		"acme": {Path: f.acmeMeta, Profile: devices.ProfileGSAG2S, ManufacturerID: "ACM",
@@ -82,6 +96,9 @@ func TestBootstrap_FactoryCRL(t *testing.T) {
 	if status, _ := f.post(t, "simpleenroll", cert1, key1, csr); status != http.StatusOK {
 		t.Fatalf("before revocation: %d", status)
 	}
+	if s := crlStep(); s != "factory CRL:ok" {
+		t.Errorf("trace before revocation: %q", s)
+	}
 
 	// The vendor revokes both factory certificates.
 	writeVendorCRL(t, crlPath, f.acme, 2, cert1.SerialNumber, cert2.SerialNumber)
@@ -89,6 +106,9 @@ func TestBootstrap_FactoryCRL(t *testing.T) {
 	status, _, body := f.postRaw(t, cert2, key2, csr2)
 	if status != http.StatusForbidden || !strings.Contains(body, "factory certificate was revoked by the vendor") {
 		t.Errorf("revoked, never enrolled: %d %q", status, body)
+	}
+	if s := crlStep(); s != "factory CRL:fail" {
+		t.Errorf("trace after revocation: %q", s)
 	}
 	if ids, _ := f.store.CertificatesForDevice(context.Background(), "acme", "AG-000124"); len(ids) != 0 {
 		t.Error("a certificate was issued with a revoked factory certificate")
@@ -116,6 +136,8 @@ func TestBootstrap_FactoryCRL(t *testing.T) {
 
 // errChecker is a registry whose CRL check fails.
 type errChecker struct{ devices.Registry }
+
+func (errChecker) HasFactoryCRL(string) bool { return true }
 
 func (errChecker) CheckFactoryChains(context.Context, string, [][]*x509.Certificate) (*devices.FactoryRevocation, error) {
 	return nil, errors.New("boom")

@@ -154,6 +154,9 @@ cat > "$OUT_DIR/config.json" <<EOF
     "base_url": "http://localhost:8080",
     "ocsp_signature_algorithm": "sha1"
   },
+  "observe": {
+    "listen": "0.0.0.0:8090"
+  },
   $VENDORS_JSON
 }
 EOF
@@ -245,14 +248,17 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
     "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key",
     "ocsp_signature_algorithm": "sha1"
   },
+  "observe": {
+    "listen": "0.0.0.0:8090"
+  },
   $VENDORS_JSON
 }
 EOF
 
 echo "Done. Try it with Docker (default local, crypto/x509-based CA backend; port 8080 serves"
-echo "the CRL and OCSP responder):"
+echo "the CRL and OCSP responder; port 8090, published to this machine only, the observation page):"
 echo
-echo "  docker run --rm -p 8443:8443 -p 8080:8080 \\"
+echo "  docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \\"
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop"
@@ -260,7 +266,7 @@ echo
 echo "...or with the openssl-backed CA (config-openssl.json + openssl-ca/, generated alongside"
 echo "config.json above), overriding the default config path:"
 echo
-echo "  docker run --rm -p 8443:8443 \\"
+echo "  docker run --rm --name estd -p 8443:8443 -p 127.0.0.1:8090:8090 \\"
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop -config /etc/estd/config-openssl.json"
@@ -268,3 +274,7 @@ echo
 echo "Then, from another terminal, either way:"
 echo
 echo "  curl --cacert $OUT_DIR/server.crt https://localhost:8443/.well-known/est/cacerts"
+echo
+echo "and watch every request at http://localhost:8090/, or in a terminal:"
+echo
+echo "  docker exec estd /usr/local/bin/estd watch"

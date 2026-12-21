@@ -247,6 +247,9 @@ func TestFileRegistry_FactoryCRLs(t *testing.T) {
 	if rev, err := r.CheckFactoryChains(ctx, "acme", chains); err != nil || rev != nil {
 		t.Fatalf("nothing revoked: %v %v", rev, err)
 	}
+	if !r.HasFactoryCRL("acme") || r.HasFactoryCRL("nope") {
+		t.Error("HasFactoryCRL with a CRL file")
+	}
 	if len(seqs.seq) != 2 {
 		t.Errorf("recorded CRL numbers: %v, want one per issuer", seqs.seq)
 	}
@@ -315,6 +318,9 @@ func TestFileRegistry_FactoryCRLs(t *testing.T) {
 	}
 	if rev, err := r2.CheckFactoryChains(ctx, "acme", chains); err != nil || rev != nil {
 		t.Errorf("no CRL file: %v %v", rev, err)
+	}
+	if r2.HasFactoryCRL("acme") {
+		t.Error("HasFactoryCRL without a CRL file")
 	}
 	if _, err := r2.CheckFactoryChains(ctx, "nope", chains); !errors.Is(err, ErrUnknownVendor) {
 		t.Errorf("unknown vendor: %v", err)

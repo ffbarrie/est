@@ -721,3 +721,25 @@ func TestValidate_CRLFile(t *testing.T) {
 		t.Errorf("missing crl_file: %v", err)
 	}
 }
+
+func TestValidate_Observe(t *testing.T) {
+	c, _ := validLocalConfig(t)
+	c.Observe = &ObserveConfig{}
+	if err := c.Validate(); err != nil || c.Observe.ObserveListen() != DefaultObserveListen {
+		t.Errorf("defaults: %v %q", err, c.Observe.ObserveListen())
+	}
+	c.Observe = &ObserveConfig{Listen: "0.0.0.0:9000", Buffer: 100}
+	if err := c.Validate(); err != nil {
+		t.Errorf("valid: %v", err)
+	}
+	for name, o := range map[string]ObserveConfig{
+		"no port":         {Listen: "localhost"},
+		"negative buffer": {Buffer: -1},
+		"EST port":        {Listen: c.ListenAddr},
+	} {
+		c.Observe = &o
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "observe") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

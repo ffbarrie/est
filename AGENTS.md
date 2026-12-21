@@ -38,7 +38,7 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status]
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer, revoke, crl) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
@@ -50,6 +50,7 @@ internal/csrattrs/      CsrAttrs response encoder for /csrattrs (cryptobyte)
 internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata, plain or signed JWS; factory CRLs)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
+internal/observe/       request traces + log tee into an in-memory event hub; web page and SSE stream (estd watch reads it)
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (signed operator metadata files)
@@ -313,6 +314,19 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   operational certificates itself (decided with the user), only logs how many the device has and the `estd revoke`
   hint; renewal is unaffected. A CRL past `nextUpdate` is still used and logged (status changes only when the vendor
   ships a new CRL). `estd revoke` doesn't load CRLs.
+- **Observation** (`internal/observe`, `internal/estapi/trace.go`, `cmd/estd/watch.go`). With `observe` configured,
+  `estapi.Server.traced` wraps the EST mux: `Hub.Begin` records the request and the client's (verified) chain, the
+  handlers add named steps through `trace(r)` (a nil `*observe.Trace` when off, every method nil-safe, so handlers
+  never check), and the wrapper records the answer from a `responseRecorder` (status, first 512 bytes of an error body,
+  Retry-After). When adding a decision to a handler, add its step next to the `http.Error`, in plain words (the page
+  and `estd watch` show them verbatim). `observe.LogHandler` tees slog records (Info and up) into the hub; estd installs
+  it over its own `stdHandler` (`cmd/estd/logging.go`), never over slog's default handler, which routes through the
+  log package and deadlocks once slog.SetDefault points the log package back at slog. The hub keeps the last
+  `buffer` events in memory and streams to subscribers without blocking: one that falls behind is disconnected and
+  resumes from Last-Event-ID; a resume point beyond the hub's newest (estd restarted) gets a `reset` event and a full
+  replay. The page builds the DOM with text nodes only (client-supplied subjects and error text; a test refuses
+  `innerHTML`). The listener is plain HTTP, unauthenticated, default `127.0.0.1:8090`, closed (not shut down
+  gracefully) on exit because streams never go idle. Access control is deliberately deferred (decided with the user).
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

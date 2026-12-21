@@ -18,6 +18,14 @@ type FactoryRevocationChecker interface {
 	// of the verified chains (leaf first) is revoked by the vendor's CRLs,
 	// nil if none is or the vendor has no CRL file.
 	CheckFactoryChains(ctx context.Context, vendorID string, chains [][]*x509.Certificate) (*FactoryRevocation, error)
+	// HasFactoryCRL reports whether the vendor has a CRL file at all.
+	HasFactoryCRL(vendorID string) bool
+}
+
+// HasFactoryCRL implements FactoryRevocationChecker.
+func (r *FileRegistry) HasFactoryCRL(vendorID string) bool {
+	vf, ok := r.vendors[vendorID]
+	return ok && vf.src.CRLPath != ""
 }
 
 // CheckFactoryChains implements FactoryRevocationChecker.
