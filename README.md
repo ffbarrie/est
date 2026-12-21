@@ -8,7 +8,8 @@ replace SCEP for networked devices such as casino slot machines:
 |---|---|---|
 | `estd` | the operator (e.g. a casino) | issues and renews certificates over mutual TLS, bootstraps devices from their factory certificates, publishes revocations (CRL, OCSP), rolls over its root CA |
 | `vendorca` | a device manufacturer | runs a factory CA, issues factory certificates (IDevIDs), ships device metadata to operators |
-| `egm` | a device (a slot machine) | commissions trust in the operator, bootstraps, renews, survives RAM clears and root rollovers |
+| `egm` | a slot machine (GSA G2S EGM) | commissions trust in the operator, bootstraps, renews, survives RAM clears and root rollovers |
+| `device` | any other device (a kiosk, a terminal, a sensor) | the same, with the generic identity instead of the G2S EGM one |
 
 The CA behind `estd` is pluggable, selected at runtime by one config field (`ca_backend`): a local, in-process CA
 built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's REST API. See
@@ -17,6 +18,7 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
 **Contents:** [Status](#status) · [Build & test](#build--test) · [Running it](#running-it) ·
 [CA backends](#ca-backends) · [Vendor bootstrap](#vendor-bootstrap-factory-certificates) ·
 [Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm) ·
+[Generic devices](#generic-devices-device) ·
 [Commissioning](#commissioning-on-the-casino-floor-egm-cacerts) ·
 [Bootstrap enrollment](#bootstrap-enrollment-egm-enroll) ·
 [Identity profiles](#identity-profiles-generic-and-gsa-g2s) ·
@@ -56,7 +58,8 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   `/cacerts`, machines adopting the new root and later dropping the old one automatically, and estd refusing to retire
   the old root while a machine still depends on it. See
   [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update).
-- **Device side:** `egm` implements the whole client lifecycle — commissioning (`/cacerts` with fingerprint
+- **Device side:** `egm` (a slot machine) and `device` (any other device) implement the whole client lifecycle, with
+  one shared EST client (`internal/estclient`) and only their identity differing — commissioning (`/cacerts` with fingerprint
   confirmation), bootstrap with its factory certificate, renewal with a new key each time, RAM clear, and root
   rollover — and `vendorca` the manufacturer's factory CA. See
   [Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm).
@@ -306,12 +309,14 @@ revocation checking of factory certificates are open follow-ups.
 
 ### Simulating the factory floor: `vendorca` and `egm`
 
-Two simulators stand in for the parties on the production line. Neither is part of estd, and estd never calls them:
+Simulators stand in for the parties on the production line. None is part of estd, and estd never calls them:
 
 - **`cmd/vendorca`** — the manufacturer's **factory CA**: infrastructure a real vendor runs itself (usually offline and
   HSM-backed) and that never talks EST.
-- **`cmd/egm`** — the **slot machine** (electronic gaming machine). This first version covers its factory identity;
-  it will grow into the EST client.
+- **`cmd/egm`** — the **slot machine** (electronic gaming machine), from its factory identity through every EST step.
+- **`cmd/device`** — **any other device** — see [Generic devices](#generic-devices-device) below. It's the same EST
+  client (`internal/estclient`, with one command-line front end, `internal/estclient/cli`); only the identity it asks
+  for differs, which is its *profile*: `egm` uses the GSA G2S EGM profile (`internal/egm`), `device` the generic one.
 
 The machine generates its own key and only a certificate request leaves it — the flow a TPM or secure element enforces
 on real hardware:
@@ -336,7 +341,7 @@ go build -o vendorca ./cmd/vendorca && go build -o egm ./cmd/egm
   `root.crt` in the vendor's `trust_anchor_files`) and `issuing.crt`/`issuing.key` (P-256, 15 years, `pathlen:0`,
   signed by the root). The root key is used only to sign the issuing CA, as an offline root would be.
 - **`egm factory-csr`** generates a P-256 key inside the machine's simulated secure element and writes a CSR whose
-  subject is **only** the serial number. The secure element (`internal/egm.SecureElement`) exposes signing and the
+  subject is **only** the serial number. The secure element (`internal/estclient.SecureElement`) exposes signing and the
   public key, never the private key; it's a key file today, and a TPM-backed implementation can replace it.
 - **`vendorca sign`** is strict. It requires a valid CSR self-signature (proof of key possession); a CSR subject
   `serialNumber` **exactly equal** to `-serial`, the serial the line is programming (in a real factory, read from the
@@ -381,6 +386,31 @@ serials to expect by writing that operator's device metadata file — exactly th
   two casinos at once.
 - `ship` adds or updates records and keeps existing ones; `unship` removes records. The file is written atomically
   (sorted by serial), so a running estd hot-reloads a complete file.
+
+### Generic devices: `device`
+
+Not everything that enrolls is a slot machine. `device` is the same client as `egm` — every command below works the
+same way with `device` in place of `egm` — with the generic identity: it asks for and accepts only
+`CN=<common name>, serialNumber=<serial>` with no OU, which is what estd issues to a vendor with the default
+`generic` [identity profile](#identity-profiles-generic-and-gsa-g2s). The common name is programmed on the line
+(`-cn`) and must be the `common_name` in the vendor's metadata for the device; without `-cn` it is the serial number,
+and the metadata needs no `common_name`. GSA rules don't apply: a generic device doesn't check estd's certificate for
+GSA roles.
+
+```bash
+go build -o device ./cmd/device
+./vendorca init -dir ./kiosk-pki -vendor "Kiosk Co"                                   # no -gsa-id
+./device factory-csr -dir ./devices/K-000001 -serial K-000001 -out k1.csr            # [-cn kiosk-1.floor]
+./vendorca sign -dir ./kiosk-pki -csr k1.csr -serial K-000001 -cn "Cashier Kiosk" -out k1-chain.pem
+./device factory-install -dir ./devices/K-000001 -chain k1-chain.pem -root ./kiosk-pki/root.crt
+./vendorca ship -dir ./kiosk-pki -operator casino-a -out kiosk-devices.json -serial K-000001
+./device cacerts -dir ./devices/K-000001 -server https://est.casino.example:8443
+./device enroll  -dir ./devices/K-000001
+```
+
+`vendorca issue` makes either kind: a slot machine with `-egm-id`, a generic device without. `scripts/gen-dev-certs.sh`
+creates one of each, from two vendors: Acme Gaming's machine `AG-000123` (`gsa-g2s`) and Kiosk Co's device
+`K-000001` (`generic`) under `devices/`.
 
 ### Commissioning on the casino floor: `egm cacerts`
 
@@ -763,7 +793,7 @@ On the machines:
   changes between the phases.
 
 Anything else is ignored: a new root without a link, a link signed by a root the machine doesn't trust, a link for
-a different name or key, or an expired link (`internal/egm/rollover.go`, fuzzed as `FuzzFindNewAnchors`).
+a different name or key, or an expired link (`internal/estclient/rollover.go`, fuzzed as `FuzzFindNewAnchors`).
 
 ## Running via Docker
 

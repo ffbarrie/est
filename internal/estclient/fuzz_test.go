@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"bytes"
@@ -169,14 +169,14 @@ func FuzzAcceptEnrollResponse(f *testing.F) {
 	// certificate for this machine's key must not be accepted (GSA §2.6.4.4).
 	f.Add(b64(certsOnly(issueForRole(f, op, opKey.Public(), "AG-1", "G2S_host", false))))
 	f.Add([]byte("x"))
-	m := Open(filepath.Join(f.TempDir(), "AG-1")) // no operator/cacerts.pem: anchor only
+	m := openTest(filepath.Join(f.TempDir(), "AG-1")) // no operator/cacerts.pem: anchor only
 
 	f.Fuzz(func(t *testing.T, body []byte) {
 		certs, err := parseCertsOnlyBody(body)
 		if err != nil {
 			return
 		}
-		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", "TST_AG-1", []*x509.Certificate{op.cert})
+		got, chain, err := m.acceptOperatorCert(certs, opKey.Public(), "AG-1", "TST_AG-1", []string{RoleOU}, []*x509.Certificate{op.cert})
 		if err != nil {
 			return
 		}

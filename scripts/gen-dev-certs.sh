@@ -58,14 +58,21 @@ rm -f "$OUT_DIR/client.csr"
 #   machines/AG-999999/factory/     a genuine Acme machine NOT shipped here
 #   vendors/acme-root.crt           the vendor root, as delivered to the operator
 #   vendors/acme-devices.json       Acme's device metadata for this operator
+# and a second manufacturer of generic devices ("Kiosk Co", cmd/device),
+# whose devices aren't slot machines: estd's "generic" identity profile,
+# CN = the device's serial:
+#   vendor-pki/kiosk/, devices/K-000001/factory/,
+#   vendors/kiosk-root.crt, vendors/kiosk-devices.json
 # Each machine generates its own key and CSR; the factory CA signs it with a
 # strict serial check; the machine installs the chain. Requires Go.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLS_DIR="$(mktemp -d)"
 trap 'rm -rf "$TOOLS_DIR"' EXIT
-(cd "$REPO_ROOT" && go build -o "$TOOLS_DIR/vendorca" ./cmd/vendorca && go build -o "$TOOLS_DIR/egm" ./cmd/egm)
+(cd "$REPO_ROOT" && go build -o "$TOOLS_DIR/vendorca" ./cmd/vendorca && go build -o "$TOOLS_DIR/egm" ./cmd/egm &&
+  go build -o "$TOOLS_DIR/device" ./cmd/device)
 VENDORCA="$TOOLS_DIR/vendorca"
 EGM="$TOOLS_DIR/egm"
+DEVICE="$TOOLS_DIR/device"
 
 mkdir -p "$OUT_DIR/vendors" "$OUT_DIR/machines"
 # "ACM" is the dev vendor's GSA manufacturer ID; each machine's EGM ID is
@@ -86,6 +93,20 @@ chmod 0644 "$OUT_DIR/vendors/acme-root.crt"
 "$VENDORCA" ship -dir "$OUT_DIR/vendor-pki/acme" -operator dev-casino -out "$OUT_DIR/vendors/acme-devices.json" \
   -serial AG-000123 -model "Phoenix 27" -attr cabinet=upright >/dev/null
 
+# Kiosk Co: no GSA manufacturer ID, no EGM IDs; its device asks for
+# CN = its serial.
+mkdir -p "$OUT_DIR/devices"
+"$VENDORCA" init -dir "$OUT_DIR/vendor-pki/kiosk" -vendor "Kiosk Co" >/dev/null
+"$DEVICE" factory-csr -dir "$OUT_DIR/devices/K-000001" -serial K-000001 -out "$TOOLS_DIR/K-000001.csr" >/dev/null
+"$VENDORCA" sign -dir "$OUT_DIR/vendor-pki/kiosk" -csr "$TOOLS_DIR/K-000001.csr" -serial K-000001 \
+  -cn "Cashier Kiosk" -out "$TOOLS_DIR/K-000001-chain.pem" >/dev/null
+"$DEVICE" factory-install -dir "$OUT_DIR/devices/K-000001" -chain "$TOOLS_DIR/K-000001-chain.pem" \
+  -root "$OUT_DIR/vendor-pki/kiosk/root.crt" >/dev/null
+cp "$OUT_DIR/vendor-pki/kiosk/root.crt" "$OUT_DIR/vendors/kiosk-root.crt"
+chmod 0644 "$OUT_DIR/vendors/kiosk-root.crt"
+"$VENDORCA" ship -dir "$OUT_DIR/vendor-pki/kiosk" -operator dev-casino -out "$OUT_DIR/vendors/kiosk-devices.json" \
+  -serial K-000001 -model "Cashier Kiosk" >/dev/null
+
 VENDORS_JSON='"vendors": [
     {
       "id": "acme",
@@ -94,6 +115,12 @@ VENDORS_JSON='"vendors": [
       "gsa_manufacturer_id": "ACM",
       "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
       "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+    },
+    {
+      "id": "kiosk",
+      "name": "Kiosk Co",
+      "trust_anchor_files": ["/etc/estd/vendors/kiosk-root.crt"],
+      "device_metadata_file": "/etc/estd/vendors/kiosk-devices.json"
     }
   ]'
 

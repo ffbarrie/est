@@ -29,7 +29,7 @@ func TestFactoryFloor(t *testing.T) {
 		if code := run(args, strings.NewReader(""), &stdout, &stderr); code != wantCode {
 			t.Errorf("%s: exit code = %d, want %d (stderr: %s)", name, code, wantCode, stderr.String())
 		}
-		if wantOut != "" && !strings.Contains(stdout.String(), wantOut) {
+		if wantOut != "" && !strings.Contains(stdout.String()+stderr.String(), wantOut) {
 			t.Errorf("%s: stdout = %q, want it to contain %q", name, stdout.String(), wantOut)
 		}
 	}
@@ -39,6 +39,7 @@ func TestFactoryFloor(t *testing.T) {
 	step("unknown", []string{"frob"}, 2, "")
 	step("status before anything", []string{"status", "-dir", machine}, 1, "")
 	step("csr missing serial", []string{"factory-csr", "-dir", machine}, 2, "")
+	step("csr missing EGM ID", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123"}, 1, "-egm-id is required")
 	step("factory-csr", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123", "-egm-id", "ACM_000123", "-out", csrPath}, 0, csrPath)
 	step("factory-csr again", []string{"factory-csr", "-dir", machine, "-serial", "AG-000123", "-egm-id", "ACM_000123"}, 1, "")
 	step("status before install", []string{"status", "-dir", machine}, 0, "not yet installed")

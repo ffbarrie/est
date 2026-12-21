@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 )
 
 // enrolledMachine is a commissioned, enrolled machine for est.
-func enrolledMachine(t *testing.T, est *fakeEST, vendor testCA) *Machine {
+func enrolledMachine(t *testing.T, est *fakeEST, vendor testCA) *Device {
 	t.Helper()
 	m := factoryMachine(t, vendor, "AG-000123")
 	commission(t, m, est)
@@ -189,7 +189,7 @@ func TestRAMClear_RefusesNonMachine(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Open(dir).RAMClear(); err == nil {
+	if err := openTest(dir).RAMClear(); err == nil {
 		t.Error("expected error for a directory without a factory serial")
 	}
 	if _, err := os.Stat(keep); err != nil {

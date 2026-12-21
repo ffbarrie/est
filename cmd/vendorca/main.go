@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/ffbarrie/est/internal/egm"
+	"github.com/ffbarrie/est/internal/estclient"
 	"github.com/ffbarrie/est/internal/vendorpki"
 )
 
@@ -145,19 +146,29 @@ func runIssue(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", "", "factory PKI directory created by init (required)")
 	out := fs.String("out", "", "machines directory; the machine is created in <out>/<serial>/ (required)")
 	serial := fs.String("serial", "", "device serial number, e.g. AG-000123 (required)")
-	egmID := fs.String("egm-id", "", "the machine's G2S EGM ID, starting with the vendor's GSA ID, e.g. ACM_000123 (required: the simulated machine is a G2S EGM)")
+	egmID := fs.String("egm-id", "", "make a GSA G2S slot machine (egm) with this EGM ID, starting with the vendor's GSA ID, e.g. ACM_000123; without it, a generic device")
 	cn := fs.String("cn", "", `subject common name, e.g. a product line (default "<vendor> EGM")`)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *dir == "" || *out == "" || *serial == "" || *egmID == "" {
-		fmt.Fprintln(stderr, "vendorca issue: -dir, -out, -serial and -egm-id are required")
+	if *dir == "" || *out == "" || *serial == "" {
+		fmt.Fprintln(stderr, "vendorca issue: -dir, -out and -serial are required")
 		fs.Usage()
 		return 2
 	}
 
-	m := egm.Open(filepath.Join(*out, *serial))
-	csrPEM, err := m.FactoryCSR(*serial, *egmID)
+	// The simulated device on the line: a slot machine if it has an EGM
+	// ID, otherwise a generic device.
+	var m *estclient.Device
+	var csrPEM []byte
+	var err error
+	if *egmID != "" {
+		m = egm.Open(filepath.Join(*out, *serial))
+		csrPEM, err = egm.FactoryCSR(m, *serial, *egmID)
+	} else {
+		m = estclient.Open(filepath.Join(*out, *serial))
+		csrPEM, err = m.FactoryCSR(*serial, nil)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "vendorca issue:", err)
 		return 1

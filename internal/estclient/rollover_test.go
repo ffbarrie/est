@@ -1,4 +1,4 @@
-package egm
+package estclient
 
 import (
 	"context"
@@ -194,7 +194,7 @@ func TestCommissioning_DuringRollover(t *testing.T) {
 
 	install := func(t *testing.T, fp string) []*x509.Certificate {
 		t.Helper()
-		m := Open(t.TempDir())
+		m := openTest(t.TempDir())
 		cc, err := FetchCACertsProvisional(context.Background(), est.url)
 		if err != nil {
 			t.Fatal(err)
@@ -226,7 +226,7 @@ func TestCommissioning_DuringRollover(t *testing.T) {
 	if a := install(t, Fingerprint(est.op.cert)); len(a) != 1 || !a[0].Equal(est.op.cert) {
 		t.Errorf("unlinked second root: anchors %d", len(a))
 	}
-	if err := Open(t.TempDir()).InstallOperatorTrust(&CACerts{Candidates: []*x509.Certificate{est.op.cert}}, "00:11"); err == nil {
+	if err := openTest(t.TempDir()).InstallOperatorTrust(&CACerts{Candidates: []*x509.Certificate{est.op.cert}}, "00:11"); err == nil {
 		t.Error("wrong fingerprint accepted")
 	}
 }
@@ -234,7 +234,7 @@ func TestCommissioning_DuringRollover(t *testing.T) {
 func TestUpdateOperatorTrust_NotCommissioned(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, OperatorDir), 0o750)
-	if _, err := Open(dir).UpdateOperatorTrust(context.Background(), "https://est.casino.test"); err != ErrNotCommissioned {
+	if _, err := openTest(dir).UpdateOperatorTrust(context.Background(), "https://est.casino.test"); err != ErrNotCommissioned {
 		t.Fatalf("err = %v, want ErrNotCommissioned", err)
 	}
 }

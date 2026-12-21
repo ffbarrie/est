@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ffbarrie/est/internal/egm"
+	"github.com/ffbarrie/est/internal/estclient"
 )
 
 func TestRun(t *testing.T) {
@@ -17,7 +18,7 @@ func TestRun(t *testing.T) {
 
 	// A machine on the line produces its CSR (the egm side of the flow).
 	m := egm.Open(filepath.Join(work, "AG-000777"))
-	csrPEM, err := m.FactoryCSR("AG-000777", "TST_"+"AG-000777")
+	csrPEM, err := egm.FactoryCSR(m, "AG-000777", "TST_"+"AG-000777")
 	if err != nil {
 		t.Fatalf("FactoryCSR: %v", err)
 	}
@@ -104,8 +105,8 @@ func TestRun(t *testing.T) {
 func TestRun_WithoutGSA(t *testing.T) {
 	work := t.TempDir()
 	pki := filepath.Join(work, "pki")
-	m := egm.Open(filepath.Join(work, "K-1"))
-	csrPEM, err := m.FactoryCSR("K-1", "TST_K-1") // the simulator's CSR; its subject's serial is what's checked
+	m := estclient.Open(filepath.Join(work, "K-1")) // a generic device
+	csrPEM, err := m.FactoryCSR("K-1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,5 +120,30 @@ func TestRun_WithoutGSA(t *testing.T) {
 		if code := run(args, &stdout, &stderr); code != 0 {
 			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
 		}
+	}
+}
+
+// TestIssue_GenericDevice: without -egm-id, issue makes a generic device.
+func TestIssue_GenericDevice(t *testing.T) {
+	work := t.TempDir()
+	pki, out := filepath.Join(work, "pki"), filepath.Join(work, "devices")
+	for _, args := range [][]string{
+		{"init", "-dir", pki, "-vendor", "Kiosk Co"},
+		{"issue", "-dir", pki, "-out", out, "-serial", "K-1", "-cn", "Cashier Kiosk"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
+		}
+	}
+	d := estclient.Open(filepath.Join(out, "K-1"))
+	if c, err := d.FactoryCertificate(); err != nil || c == nil || c.Subject.SerialNumber != "K-1" {
+		t.Fatalf("factory cert %v, %v", c, err)
+	}
+	if cn, ous, err := d.Profile.Identity(d); err != nil || cn != "K-1" || ous != nil {
+		t.Errorf("identity %q %v, %v", cn, ous, err)
+	}
+	if id, _ := d.FactoryFile("egm-id"); id != "" {
+		t.Errorf("generic device has an EGM ID %q", id)
 	}
 }
