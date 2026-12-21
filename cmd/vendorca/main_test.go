@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,11 +61,11 @@ func TestRun(t *testing.T) {
 		{"ship missing flags", []string{"ship", "-dir", pki, "-operator", "casino-a"}, 2, ""},
 		{"ship bad attr", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123", "-attr", "nokey"}, 2, ""},
 		{"ship never issued", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-404"}, 1, ""},
-		{"ship", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123,AG-000777", "-model", "Phoenix 27", "-attr", "cabinet=upright"}, 0, "Shipped 2"},
+		{"ship", []string{"ship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123,AG-000777", "-model", "Phoenix 27", "-attr", "cabinet=upright"}, 0, "signed, sequence 1, 2 device(s)"},
 		{"ship elsewhere", []string{"ship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 1, ""},
 		{"unship missing flags", []string{"unship", "-dir", pki}, 2, ""},
 		{"unship wrong operator", []string{"unship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 1, ""},
-		{"unship", []string{"unship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123"}, 0, "Removed 1"},
+		{"unship", []string{"unship", "-dir", pki, "-operator", "casino-a", "-out", metaA, "-serial", "AG-000123"}, 0, "signed, sequence 2, 1 device(s)"},
 		{"ship after transfer", []string{"ship", "-dir", pki, "-operator", "casino-b", "-out", metaB, "-serial", "AG-000123"}, 0, "Shipped 1"},
 	}
 	for _, tc := range cases {
@@ -88,7 +90,7 @@ func TestRun(t *testing.T) {
 	}
 	// After the transfer each casino expects exactly its own machines.
 	for path, want := range map[string]string{metaA: "AG-000777", metaB: "AG-000123"} {
-		data, err := os.ReadFile(path)
+		data, err := signedPayload(path)
 		if err != nil || !strings.Contains(string(data), want) || strings.Count(string(data), "serial_number") != 1 {
 			t.Errorf("%s = %s (err %v), want only %s", path, data, err, want)
 		}
@@ -145,5 +147,36 @@ func TestIssue_GenericDevice(t *testing.T) {
 	}
 	if id, _ := d.FactoryFile("egm-id"); id != "" {
 		t.Errorf("generic device has an EGM ID %q", id)
+	}
+}
+
+// signedPayload is the payload of a signed metadata file.
+func signedPayload(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var jws struct{ Payload string }
+	if err := json.Unmarshal(data, &jws); err != nil {
+		return nil, err
+	}
+	return base64.RawURLEncoding.DecodeString(jws.Payload)
+}
+
+func TestMetadataSigner(t *testing.T) {
+	pki := filepath.Join(t.TempDir(), "pki")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", "-dir", pki, "-vendor", "Acme Gaming"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init: %s", stderr.String())
+	}
+	if code := run([]string{"metadata-signer", "-dir", pki}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "renew") {
+		t.Errorf("second signer without -renew: %d %s", code, stderr.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"metadata-signer", "-dir", pki, "-renew"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Metadata Signer") {
+		t.Errorf("renew: %d %s %s", code, stdout.String(), stderr.String())
+	}
+	if code := run([]string{"metadata-signer"}, &stdout, &stderr); code != 2 {
+		t.Errorf("no -dir: %d", code)
 	}
 }

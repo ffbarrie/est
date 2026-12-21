@@ -10,6 +10,11 @@
 //	vendorca issue -dir <pki-dir> -out <machines-dir> -serial AG-000123 [-egm-id ACM_000123] [-cn "Phoenix 27"]
 //	vendorca ship   -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...] [-model M] [-attr k=v ...]
 //	vendorca unship -dir <pki-dir> -operator casino-a -out acme-devices.json -serial AG-000123 [-serial ...]
+//	vendorca metadata-signer -dir <pki-dir> [-renew]
+//
+// ship and unship sign the operator's device list (see internal/vendorpki)
+// when the PKI has a metadata signer, which init creates; metadata-signer
+// adds one to an older PKI or renews it.
 //
 // "sign" is the factory CA's real job: a machine (see cmd/egm) generates
 // its key and CSR, and the factory CA certifies it. "issue" is a test-setup
@@ -43,6 +48,7 @@ Commands:
   issue  shortcut: create a machine, sign its CSR and install the result
   ship   tell an operator which machines to expect (writes its device metadata file)
   unship remove machines from an operator's metadata (transfer or retirement)
+  metadata-signer  issue (or -renew) the certificate that signs device lists; init creates one
 
 Run "vendorca <command> -h" for a command's flags.
 `
@@ -63,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runShip(args[1:], stdout, stderr)
 	case "unship":
 		return runUnship(args[1:], stdout, stderr)
+	case "metadata-signer":
+		return runMetadataSigner(args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -92,7 +100,40 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Created factory PKI for %q in %s\n", *vendor, *dir)
 	fmt.Fprintf(stdout, "Trust anchor for operators (estd vendors[].trust_anchor_files): %s\n", vendorpki.RootCertPath(*dir))
+	fmt.Fprintln(stdout, "Device lists shipped to operators will be signed (estd vendors[].require_signed_metadata).")
 	return 0
+}
+
+func runMetadataSigner(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("metadata-signer", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", "", "factory PKI directory (required)")
+	renew := fs.Bool("renew", false, "replace the current signer (its certificate moves to retired-signers/, its key is deleted)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *dir == "" {
+		fmt.Fprintln(stderr, "vendorca metadata-signer: -dir is required")
+		fs.Usage()
+		return 2
+	}
+	cert, err := vendorpki.IssueMetadataSigner(*dir, *renew)
+	if err != nil {
+		fmt.Fprintln(stderr, "vendorca metadata-signer:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Metadata signer: %s, valid until %s\n", cert.Subject, cert.NotAfter.UTC().Format("2006-01-02"))
+	fmt.Fprintln(stdout, "Lists already shipped keep their signature; re-ship (or unship) to sign one with this signer.")
+	return 0
+}
+
+// describeWritten says what ship or unship wrote.
+func describeWritten(w io.Writer, path string, wr *vendorpki.Written) {
+	if wr.Signed {
+		fmt.Fprintf(w, "Operator metadata file: %s (signed, sequence %d, %d device(s))\n", path, wr.Sequence, wr.Devices)
+	} else {
+		fmt.Fprintf(w, "Operator metadata file: %s (UNSIGNED: this PKI has no metadata signer; see vendorca metadata-signer)\n", path)
+	}
 }
 
 func runSign(args []string, stdout, stderr io.Writer) int {
@@ -247,14 +288,15 @@ func runShip(args []string, stdout, stderr io.Writer) int {
 		}
 		attributes[k] = v
 	}
-	if err := vendorpki.Ship(*dir, vendorpki.ShipOptions{
+	wr, err := vendorpki.Ship(*dir, vendorpki.ShipOptions{
 		Operator: *operator, MetadataFile: *out, Serials: serials, Model: *model, Attributes: attributes,
-	}); err != nil {
+	})
+	if err != nil {
 		fmt.Fprintln(stderr, "vendorca ship:", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Shipped %d machine(s) to %s: %s\n", len(serials), *operator, strings.Join(serials, ", "))
-	fmt.Fprintf(stdout, "Operator metadata file: %s\n", *out)
+	describeWritten(stdout, *out, wr)
 	return 0
 }
 
@@ -274,10 +316,12 @@ func runUnship(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	if err := vendorpki.Unship(*dir, *operator, *out, serials); err != nil {
+	wr, err := vendorpki.Unship(*dir, *operator, *out, serials)
+	if err != nil {
 		fmt.Fprintln(stderr, "vendorca unship:", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Removed %d machine(s) from %s: %s\n", len(serials), *operator, strings.Join(serials, ", "))
+	describeWritten(stdout, *out, wr)
 	return 0
 }

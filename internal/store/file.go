@@ -34,8 +34,9 @@ import (
 // writing to dir; mu serializes read-modify-write updates of the device
 // index within this process.
 type FileStore struct {
-	dir string
-	mu  sync.Mutex
+	dir   string
+	mu    sync.Mutex
+	seqMu sync.Mutex // SetMetadataSequence's read-check-write
 }
 
 // NewFileStore returns a FileStore rooted at dir. dir is created if it does

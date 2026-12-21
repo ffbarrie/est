@@ -182,11 +182,12 @@ func runRevoke(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Revoking a machine's certificates doesn't stop it from bootstrapping
 	// again with its factory certificate while its vendor still lists it.
 	if deviceSerial != "" && len(cfg.Vendors) > 0 {
-		files := make(map[string]devices.Source, len(cfg.Vendors))
-		for _, v := range cfg.Vendors {
-			files[v.ID] = devices.Source{Path: v.DeviceMetadataFile, Profile: v.IdentityProfile, ManufacturerID: v.GSAManufacturerID}
+		_, files, err := metadataSources(cfg, nil)
+		var reg *devices.FileRegistry
+		if err == nil {
+			reg, err = devices.NewFileRegistry(files)
 		}
-		if reg, err := devices.NewFileRegistry(files); err != nil {
+		if err != nil {
 			fmt.Fprintf(stderr, "estd revoke: note: couldn't check vendor metadata: %v\n", err)
 		} else {
 			if _, err := reg.Lookup(ctx, vendorID, deviceSerial); err == nil {

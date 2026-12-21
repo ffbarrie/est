@@ -114,3 +114,11 @@ func newTestServerWithBackends(t *testing.T, tc testCA, caBackend ca.CABackend, 
 	t.Cleanup(ts.Close)
 	return ts
 }
+
+func (f *fakeStore) MetadataSequence(context.Context, string) (uint64, string, error) {
+	return 0, "", nil
+}
+
+func (f *fakeStore) SetMetadataSequence(context.Context, string, uint64, string) error {
+	return nil
+}

@@ -64,15 +64,24 @@ func TestLoadVendors(t *testing.T) {
 			{ID: "acme", IdentityProfile: "gsa-g2s", GSAManufacturerID: "ACM", TrustAnchorFiles: []string{acmeCA}, DeviceMetadataFile: metadata},
 		},
 	}
-	va, reg, err := loadVendors(cfg)
+	va, reg, err := loadVendors(cfg, nil)
 	if err != nil || va == nil || reg == nil {
 		t.Fatalf("loadVendors: va=%v reg=%v err=%v", va, reg, err)
+	}
+
+	// require_signed_metadata reaches the registry: this plain file is refused.
+	signed := *cfg
+	signed.OperatorID = "dev-casino"
+	signed.Vendors = []config.VendorConfig{cfg.Vendors[0]}
+	signed.Vendors[0].RequireSignedMetadata = true
+	if _, _, err := loadVendors(&signed, nil); err == nil || !strings.Contains(err.Error(), "must be signed") {
+		t.Errorf("require_signed_metadata with a plain file: %v", err)
 	}
 
 	t.Run("vendor anchor reused as operational", func(t *testing.T) {
 		bad := *cfg
 		bad.ClientCAFiles = []string{opCA, acmeCA}
-		if _, _, err := loadVendors(&bad); err == nil {
+		if _, _, err := loadVendors(&bad, nil); err == nil {
 			t.Error("expected error, got nil")
 		}
 	})
@@ -83,14 +92,14 @@ func TestLoadVendors(t *testing.T) {
 		}
 		bad := *cfg
 		bad.Vendors = []config.VendorConfig{{ID: "acme", TrustAnchorFiles: []string{acmeCA}, DeviceMetadataFile: badMeta}}
-		if _, _, err := loadVendors(&bad); err == nil {
+		if _, _, err := loadVendors(&bad, nil); err == nil {
 			t.Error("expected error, got nil")
 		}
 	})
 	t.Run("anchor file with no certificates", func(t *testing.T) {
 		bad := *cfg
 		bad.Vendors = []config.VendorConfig{{ID: "acme", TrustAnchorFiles: []string{metadata}, DeviceMetadataFile: metadata}}
-		if _, _, err := loadVendors(&bad); err == nil {
+		if _, _, err := loadVendors(&bad, nil); err == nil {
 			t.Error("expected error, got nil")
 		}
 	})
