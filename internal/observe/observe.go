@@ -258,7 +258,7 @@ func (t *Trace) End(status int, detail string, kv ...string) {
 	switch {
 	case status == http.StatusAccepted:
 		outcome = Hold
-	case status >= 400:
+	case status >= 400, status == 0: // 0: no answer was sent
 		outcome = Fail
 	}
 	t.hub.Publish(Event{Type: TypeResponse, Request: t.id, Endpoint: t.endpoint, Status: status, Outcome: outcome,

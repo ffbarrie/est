@@ -10,13 +10,16 @@
 FROM --platform=$BUILDPLATFORM golang:1.26.5-bookworm AS build
 ARG TARGETOS
 ARG TARGETARCH
+# BUILD_TAGS=estddev builds the development image, with forced failures
+# (never run in production): docker build --build-arg BUILD_TAGS=estddev .
+ARG BUILD_TAGS=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/estd ./cmd/estd
+    go build -trimpath -tags "$BUILD_TAGS" -ldflags="-s -w" -o /out/estd ./cmd/estd
 
 # distroless "nonroot" runs as uid/gid 65532 by default, has no shell, no
 # package manager — matches this project's "minimal attack surface, no

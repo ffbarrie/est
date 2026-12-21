@@ -63,6 +63,14 @@
   .logline { padding: 3px 0; border-bottom: 1px solid var(--rule); white-space: pre-wrap; word-break: break-word; }
   .lvl-WARN { color: var(--hold); } .lvl-ERROR { color: var(--fail); }
   .empty { color: var(--quiet); padding: 24px; }
+  [hidden] { display: none !important; }
+  .devbadge { font-size: 11px; font-weight: 700; color: var(--fail); border: 1px solid var(--fail); border-radius: 4px; padding: 1px 6px; }
+  form.rule { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px 14px; max-width: 900px; margin: 12px 0 20px; }
+  form.rule label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--quiet); }
+  form.rule input, form.rule select { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
+  form.rule .actions { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
+  .rulerow { display: grid; grid-template-columns: 50px 1fr auto; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--rule); max-width: 900px; }
+  .err { color: var(--fail); }
   table.kv { font-size: 12px; border-collapse: collapse; } table.kv td { padding: 1px 8px 1px 0; vertical-align: top; } table.kv td:first-child { color: var(--quiet); }
 </style>
 </head>
@@ -73,6 +81,8 @@
   <input type="search" id="filter" placeholder="Filter: device, subject, endpoint, status">
   <button id="tab-req" class="on">Requests</button>
   <button id="tab-log">Server log</button>
+  <button id="tab-dev" hidden>Forced failures</button>
+  <span id="devbadge" class="devbadge" hidden>DEVELOPMENT BUILD</span>
   <button id="pause">Pause</button>
   <button id="clear">Clear</button>
 </header>
@@ -140,7 +150,7 @@
       const st = statusOf(r);
       list.append(el('div', {class: 'row' + (id === selected ? ' sel' : ''), onclick: () => { selected = id; render(); }},
         el('span', {class: 'who'}, who(r)),
-        el('span', {class: 'badge ' + st}, r.end ? r.end.status : '…'),
+        el('span', {class: 'badge ' + st}, r.end ? (r.end.status || 'dropped') : '…'),
         el('span', {class: 'meta'}, `#${id} · ${r.request ? r.request.endpoint : ''} · ${r.request ? time(r.request.time) : ''}` +
           (r.end ? ` · ${r.end.duration_ms.toFixed(1)} ms` : ''))));
       if (++n >= 500) break;
@@ -159,7 +169,85 @@
       c.pem ? el('details', {}, el('summary', {}, 'PEM'), el('pre', {}, c.pem)) : null);
   }
 
+  // Forced failures (development build only): rules from dev/faults.
+  let devRules = [], devError = '';
+  async function devCall(method, path, body) {
+    const opts = {method, headers: {}};
+    if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    const resp = await fetch('dev/faults' + path, opts);
+    const text = await resp.text();
+    if (!resp.ok) throw new Error(text.trim() || resp.statusText);
+    return text ? JSON.parse(text) : null;
+  }
+  let rulesBox = null, devMsg = null;
+  async function devRefresh() {
+    try { devRules = (await devCall('GET', '')).rules || []; } catch (e) { devError = e.message; }
+    drawRules();
+  }
+  function drawRules() {
+    if (!rulesBox || view !== 'dev') return;
+    devMsg.textContent = devError;
+    const remove = (path) => async () => { try { await devCall('DELETE', path); devError = ''; } catch (e) { devError = e.message; } devRefresh(); };
+    rulesBox.replaceChildren(...(devRules.length ? devRules.map(r => el('div', {class: 'rulerow'},
+      el('span', {class: 'fail'}, `#${r.id}`), el('span', {}, describeRule(r)),
+      el('button', {onclick: remove('/' + r.id)}, 'Remove')))
+      : [el('div', {class: 'empty'}, 'No forced failures: requests are handled normally.')]));
+  }
+  function describeRule(r) {
+    const what = {status: `answer ${r.status}${r.message ? ' "' + r.message + '"' : ''}`, pending: 'answer 202 pending',
+      delay: `wait ${r.delay}, then handle normally`, drop: 'drop the connection', drop_after: 'handle, then drop the connection'}[r.action] || r.action;
+    const ra = r.retry_after && r.retry_after !== '0s' ? ` with Retry-After ${r.retry_after}` : '';
+    const count = r.times ? `${r.remaining} of ${r.times} left` : 'until removed';
+    return `${what}${ra} · ${r.endpoint || 'any endpoint'} · ${r.device || 'any device'} · ${count} · applied ${r.hits}×`;
+  }
+  function renderDev() {
+    const field = (label, input) => el('label', {}, label, input);
+    const action = el('select', {name: 'action'}, ...['status', 'pending', 'delay', 'drop', 'drop_after'].map(a => el('option', {value: a}, a)));
+    const endpoint = el('select', {name: 'endpoint'}, el('option', {value: ''}, 'any'),
+      ...['simpleenroll', 'simplereenroll', 'cacerts', 'csrattrs'].map(a => el('option', {value: a}, a)));
+    const device = el('input', {name: 'device', placeholder: 'any, or e.g. AG-000123'});
+    const status = el('input', {name: 'status', type: 'number', min: '400', max: '599', value: '503'});
+    const message = el('input', {name: 'message', placeholder: '(default text)'});
+    const retry = el('input', {name: 'retry_after', placeholder: 'e.g. 30s'});
+    const delay = el('input', {name: 'delay', placeholder: 'e.g. 5s'});
+    const times = el('input', {name: 'times', type: 'number', min: '0', value: '1'});
+    const msg = el('span', {class: 'err'}, devError);
+    devMsg = msg;
+    const show = () => {
+      const a = action.value;
+      status.parentNode.hidden = a !== 'status';
+      message.parentNode.hidden = retry.parentNode.hidden = !(a === 'status' || a === 'pending');
+      delay.parentNode.hidden = a !== 'delay';
+    };
+    action.addEventListener('change', show);
+    const form = el('form', {class: 'rule', onsubmit: async (ev) => {
+      ev.preventDefault();
+      const r = {action: action.value};
+      if (endpoint.value) r.endpoint = endpoint.value;
+      if (device.value.trim()) r.device = device.value.trim();
+      if (r.action === 'status') r.status = Number(status.value);
+      if ((r.action === 'status' || r.action === 'pending') && message.value) r.message = message.value;
+      if ((r.action === 'status' || r.action === 'pending') && retry.value.trim()) r.retry_after = retry.value.trim();
+      if (r.action === 'delay') r.delay = delay.value.trim();
+      if (Number(times.value) > 0) r.times = Number(times.value);
+      try { await devCall('POST', '', r); devError = ''; } catch (e) { devError = e.message; }
+      devRefresh();
+    }},
+      field('Action', action), field('Endpoint', endpoint), field('Device (serialNumber)', device),
+      field('Status', status), field('Message', message), field('Retry-After', retry), field('Delay', delay),
+      field('Times (0 = until removed)', times),
+      el('div', {class: 'actions'}, el('button', {type: 'submit'}, 'Add rule'),
+        el('button', {type: 'button', onclick: async () => { try { await devCall('DELETE', ''); devError = ''; } catch (e) { devError = e.message; } devRefresh(); }}, 'Remove all'), msg));
+    rulesBox = el('div', {});
+    detail.replaceChildren(el('h2', {}, 'Forced failures'),
+      el('div', {class: 'sub'}, 'Development build only. Matching requests are answered as told instead of handled; each shows as a "forced failure" step. Rules are kept in memory until removed or estd restarts.'),
+      form, rulesBox);
+    show();
+    drawRules();
+  }
+
   function renderDetail() {
+    if (view === 'dev') { renderDev(); return; }
     if (view === 'log') {
       const q = filter.value.trim().toLowerCase();
       const box = el('div', {id: 'log'});
@@ -192,7 +280,7 @@
     if (r.end) {
       const extra = Object.entries(r.end.fields || {}).map(([k, v]) => `${k}: ${v}`).join(', ');
       ladder.append(el('div', {class: 'msg'}, el('div', {class: 'arrow left'}),
-        el('div', {class: 'msg-label'}, el('span', {class: r.end.outcome}, `${r.end.status}`), ` ${r.end.detail || ''}${extra ? '  (' + extra + ')' : ''}  · ${r.end.duration_ms.toFixed(1)} ms`)));
+        el('div', {class: 'msg-label'}, el('span', {class: r.end.outcome}, `${r.end.status || 'no answer'}`), ` ${r.end.detail || ''}${extra ? '  (' + extra + ')' : ''}  · ${r.end.duration_ms.toFixed(1)} ms`)));
     } else {
       ladder.append(el('div', {class: 'msg'}, el('div', {}), el('div', {class: 'msg-label'}, 'in progress…')));
     }
@@ -205,7 +293,7 @@
       certs.length ? el('div', {class: 'certs'}, ...certs.map(certCard)) : null);
   }
 
-  function render() { renderList(); renderDetail(); }
+  function render() { renderList(); if (view !== 'dev' || !detail.querySelector('form.rule')) renderDetail(); }
   let scheduled = false;
   function schedule() { if (!scheduled) { scheduled = true; requestAnimationFrame(() => { scheduled = false; render(); }); } }
 
@@ -222,13 +310,22 @@
       if (e.seq <= lastSeq) return;
       if (paused) { pending.push(e); return; }
       apply(e);
+      if (e.type === 'step' && e.step === 'forced failure' && view === 'dev') devRefresh();
       if (selected === null && e.type === 'request') selected = e.request;
       schedule();
     };
   }
 
-  document.getElementById('tab-req').onclick = (ev) => { view = 'requests'; ev.target.classList.add('on'); document.getElementById('tab-log').classList.remove('on'); render(); };
-  document.getElementById('tab-log').onclick = (ev) => { view = 'log'; ev.target.classList.add('on'); document.getElementById('tab-req').classList.remove('on'); render(); };
+  const tabs = ['req', 'log', 'dev'];
+  const pick = (name, v) => () => {
+    view = v;
+    for (const t of tabs) document.getElementById('tab-' + t).classList.toggle('on', t === name);
+    if (v === 'dev') { renderDev(); devRefresh(); } else { rulesBox = null; render(); }
+  };
+  document.getElementById('tab-req').onclick = pick('req', 'requests');
+  document.getElementById('tab-log').onclick = pick('log', 'log');
+  document.getElementById('tab-dev').onclick = pick('dev', 'dev');
+  fetch('dev/faults').then(r => { if (r.ok) { document.getElementById('tab-dev').hidden = false; document.getElementById('devbadge').hidden = false; } }).catch(() => {});
   document.getElementById('pause').onclick = (ev) => {
     paused = !paused; ev.target.textContent = paused ? 'Resume' : 'Pause'; ev.target.classList.toggle('on', paused);
     if (!paused) { pending.splice(0).forEach(apply); render(); }

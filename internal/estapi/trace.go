@@ -103,3 +103,22 @@ func traceAnchor(r *http.Request, vendorID string, isVendor bool) {
 	}
 	trace(r).Step("trust anchor", observe.OK, "an operational certificate (client_ca_files)")
 }
+
+// FaultInjector may take over a request (internal/faults): Intercept
+// answers it (or drops it) and returns true, or returns false to let next
+// handle it, possibly after a delay.
+type FaultInjector interface {
+	Intercept(w http.ResponseWriter, r *http.Request, next http.Handler) bool
+}
+
+// faulted runs Server.Faults, inside the trace so a forced failure shows
+// as a step of the request. It looks at Faults on every request, so it may
+// be set after Handler was built.
+func (s *Server) faulted(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Faults != nil && s.Faults.Intercept(w, r, next) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

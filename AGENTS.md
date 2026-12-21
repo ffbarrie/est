@@ -38,7 +38,8 @@ history / PR description for the exact recipe if you need to redo this by hand.
 ## Layout
 
 ```
-cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch
+cmd/estd/main.go        entrypoint: config load, wiring, TLS listener, graceful shutdown; subcommands revoke, approve, rollover [status], watch, fail
+cmd/estd/dev_on.go      development build only (-tags estddev): forced failures; dev_off.go is the production no-op
 cmd/vendorca/           simulated vendor factory CA CLI (init, sign, issue, ship, unship, metadata-signer, revoke, crl) — not part of estd
 cmd/egm/                simulated slot machine (GSA G2S EGM) CLI: internal/estclient/cli with internal/egm's profile — not part of estd
 cmd/device/             simulated generic device CLI: the same, with the generic profile — not part of estd
@@ -51,6 +52,7 @@ internal/store/         Store interface + FileStore (CSR/cert persistence)
 internal/devices/       Registry interface + FileRegistry (vendor device metadata, plain or signed JWS; factory CRLs)
 internal/estapi/        HTTP handlers, TLS/mTLS config, routing
 internal/observe/       request traces + log tee into an in-memory event hub; web page and SSE stream (estd watch reads it)
+internal/faults/        forced-failure rules and their /dev/faults API (only linked into the development build)
 internal/revocation/    CRL + OCSP responder over plain HTTP (local and openssl backends), from store revocations
 internal/config/        JSON config loading + validation
 internal/vendorpki/     two-tier factory CA; strict CSR signing; shipping (signed operator metadata files)
@@ -327,6 +329,14 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   replay. The page builds the DOM with text nodes only (client-supplied subjects and error text; a test refuses
   `innerHTML`). The listener is plain HTTP, unauthenticated, default `127.0.0.1:8090`, closed (not shut down
   gracefully) on exit because streams never go idle. Access control is deliberately deferred (decided with the user).
+- **Forced failures** (`internal/faults`, `cmd/estd/dev_on.go`, `cmd/estd/fail.go`). Development build only:
+  `go build -tags estddev` (Dockerfile `BUILD_TAGS`). Only `dev_on.go` imports `internal/faults`, so a production
+  binary contains none of it (`go list -deps ./cmd/estd | grep faults` must print nothing without the tag); keep it
+  that way. `setupDev` sets `estapi.Server.Faults` (an interface, checked on every request inside `traced`, so it may
+  be set after `Handler()`) and mounts `/dev/` on the observation mux. The management API takes JSON only and refuses
+  a cross-origin `Origin`, so a web page can't change the rules. `drop` and `drop_after` end the trace with status 0
+  (a failure) and abort with `http.ErrAbortHandler`. `estd fail` is in both builds and says so when the server has
+  no `/dev/faults`. CI vets and tests the development build too.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

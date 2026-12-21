@@ -285,6 +285,45 @@ plain HTTP with **no authentication yet**, so it defaults to this machine only. 
 of the container's interfaces (`"listen": "0.0.0.0:8090"`, as the dev configs do) and publish the port to the host's
 localhost only: `docker run -p 127.0.0.1:8090:8090 …`.
 
+## Forcing failures (development build only)
+
+To see how a client copes when things go wrong, a **development build** of estd can be told to answer EST requests
+with a failure instead of handling them. It is a separate build, so a production estd can't do this at all:
+
+```sh
+go build -tags estddev -o estd ./cmd/estd                 # or, for a container:
+docker build --build-arg BUILD_TAGS=estddev -t estd:dev .
+```
+
+It logs `DEVELOPMENT BUILD of estd … Never run this build in production.` at startup. Rules are managed on the
+observation listener (so `observe` must be configured): from the **Forced failures** tab of the web page, which only
+appears on a development build, or with `estd fail`:
+
+```sh
+estd fail add -action pending -endpoint simpleenroll -device AG-000123 -retry-after 10s -times 2
+estd fail add -action status -status 503 -message "CA maintenance" -retry-after 2m -endpoint simplereenroll
+estd fail add -action delay -delay 5s
+estd fail list
+estd fail clear [-id N]                                   # without -id: remove every rule
+```
+
+| Action | What the client gets |
+|---|---|
+| `status` | the HTTP status you choose (400–599), with `-message` and an optional Retry-After |
+| `pending` | 202 with Retry-After (default 60 s), as if waiting for operator approval |
+| `delay` | the normal answer, `-delay` later (at most 2 minutes) |
+| `drop` | the connection closes without any answer |
+| `drop_after` | estd does the work (a certificate is issued and stored), then the connection closes: the machine never receives what it was issued |
+
+A rule can be limited to one endpoint (`cacerts`, `simpleenroll`, `simplereenroll`, `csrattrs`) and one
+device (the serialNumber in its client certificate), and to `-times N` requests (0: until removed). The first matching
+rule applies. Each forced failure shows in the request's ladder as a ✗ `forced failure` step naming the rule, and in
+estd's log. Rules are kept in memory only, so a restart clears them; `estd fail` uses `-url http://127.0.0.1:8090`
+unless told otherwise, and against a production estd it says that estd isn't a development build.
+
+Clients may retry a GET by themselves after a dropped connection (Go's HTTP client does, for `/cacerts`), so a `drop`
+rule on `cacerts` with `-times 1` may go unnoticed: use `-times 2` or leave it until removed.
+
 ## Vendor bootstrap (factory certificates)
 
 Devices such as slot machines can arrive with a **factory certificate** (an IDevID, per IEEE 802.1AR) issued by

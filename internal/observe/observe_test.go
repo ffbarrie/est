@@ -317,3 +317,15 @@ func TestHandler(t *testing.T) {
 		t.Errorf("bad since on the stream: %d", resp.StatusCode)
 	}
 }
+
+func TestTrace_EndOutcome(t *testing.T) {
+	for status, want := range map[int]Outcome{200: OK, 202: Hold, 400: Fail, 503: Fail, 0: Fail} {
+		h := NewHub(10)
+		tr := h.Begin(httptest.NewRequest("GET", "/.well-known/est/cacerts", nil), "cacerts")
+		tr.End(status, "")
+		ev := h.Since(0)
+		if got := ev[len(ev)-1].Outcome; got != want {
+			t.Errorf("End(%d): outcome %q, want %q", status, got, want)
+		}
+	}
+}
