@@ -102,6 +102,10 @@ type Config struct {
 	// to it. Optional; "local" and "openssl" backends. `estd rollover`
 	// creates the files.
 	CARollover *CARolloverConfig `json:"ca_rollover,omitempty"`
+
+	// Approval tunes operator approval of bootstrap enrollments, for
+	// vendors with require_approval. Optional.
+	Approval *ApprovalConfig `json:"approval,omitempty"`
 }
 
 // CARolloverConfig names the three certificates estd serves alongside the
@@ -183,6 +187,25 @@ func (r *RevocationConfig) OCSPHash() crypto.Hash {
 	return crypto.SHA256
 }
 
+// ApprovalConfig tunes operator approval of bootstrap enrollments.
+type ApprovalConfig struct {
+	// RetryAfter is how long a held device is told to wait before asking
+	// again (Retry-After). Default 1m.
+	RetryAfter Duration `json:"retry_after,omitempty"`
+	// Validity is how long an approval stays usable if the device doesn't
+	// come back for it; after that its next request waits again. Default
+	// 24h.
+	Validity Duration `json:"validity,omitempty"`
+}
+
+// ApprovalValidity is the configured approval validity (default 24h).
+func (c *Config) ApprovalValidity() time.Duration {
+	if c.Approval != nil && c.Approval.Validity > 0 {
+		return time.Duration(c.Approval.Validity)
+	}
+	return 24 * time.Hour
+}
+
 // VendorConfig is one device manufacturer whose factory certificates may
 // be used for initial enrollment (/simpleenroll), subject to that
 // vendor's device metadata.
@@ -207,6 +230,13 @@ type VendorConfig struct {
 	// (e.g. "ACM" in "ACM_000123"). Required with the gsa-g2s profile, and
 	// unique across such vendors; not used otherwise.
 	GSAManufacturerID string `json:"gsa_manufacturer_id,omitempty"`
+
+	// RequireApproval says which of the vendor's bootstrap enrollments wait
+	// for an operator (`estd approve`; the device gets 202 + Retry-After
+	// meanwhile, RFC 7030 §4.2.3): "none" (default), "rebootstrap" (a
+	// device that already has certificates: after a RAM clear, or a clone)
+	// or "all".
+	RequireApproval string `json:"require_approval,omitempty"`
 
 	// TrustAnchorFiles are PEM bundles of the CA certificate(s) that issue
 	// this vendor's factory certificates. Trust in them is scoped: a
@@ -495,6 +525,10 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: issued_ext_key_usage applies to the local CA; with %q set it in the CA's own profile", c.CABackend)
 	}
 
+	if a := c.Approval; a != nil && (time.Duration(a.RetryAfter) < 0 || time.Duration(a.Validity) < 0) {
+		return errors.New("config: approval durations must not be negative")
+	}
+
 	vendorIDs := make(map[string]bool, len(c.Vendors))
 	gsaIDs := make(map[string]string, len(c.Vendors))
 	for i, v := range c.Vendors {
@@ -505,6 +539,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate vendor id %q", v.ID)
 		}
 		vendorIDs[v.ID] = true
+		switch v.RequireApproval {
+		case "", "none", "rebootstrap", "all":
+		default:
+			return fmt.Errorf("config: vendors[%q].require_approval %q must be \"none\", \"rebootstrap\" or \"all\"", v.ID, v.RequireApproval)
+		}
 		switch v.IdentityProfile {
 		case "", "generic":
 			if v.GSAManufacturerID != "" {

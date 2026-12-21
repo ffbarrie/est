@@ -53,6 +53,10 @@ type Server struct {
 	// root and the two link certificates. Nil outside a rollover.
 	RolloverCerts []*x509.Certificate
 
+	// Approval, if set, holds bootstraps for an operator's approval per
+	// vendor (202 + Retry-After until `estd approve`).
+	Approval *ApprovalPolicy
+
 	// OnRevoke, if set, is called after a request has recorded
 	// revocations (a device re-bootstrapped), e.g. so a cached CRL is
 	// rebuilt at once instead of at its next scheduled look at the store.

@@ -101,6 +101,17 @@ type Store interface {
 	// which are still issued by a root being retired. Order is
 	// unspecified. A whole-store scan: not for request paths.
 	ListCertificates(ctx context.Context) ([]*x509.Certificate, error)
+
+	// Bootstrap requests held for operator approval (see ApprovalRequest).
+	// CreateApprovalRequest records a new one (ErrExists if one with its ID
+	// is on record), ApprovalRequest returns one (nil if none),
+	// PutApprovalRequest records a decision on an existing one,
+	// DeleteApprovalRequest removes one, ListApprovalRequests lists all.
+	CreateApprovalRequest(ctx context.Context, req ApprovalRequest) error
+	ApprovalRequest(ctx context.Context, id string) (*ApprovalRequest, error)
+	PutApprovalRequest(ctx context.Context, req ApprovalRequest) error
+	DeleteApprovalRequest(ctx context.Context, id string) error
+	ListApprovalRequests(ctx context.Context) ([]ApprovalRequest, error)
 }
 
 // RevokedCertificate pairs a revoked certificate's serial number with its

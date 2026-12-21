@@ -54,6 +54,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   backend and a `revocation` config, it also **publishes** them as a signed CRL and through an OCSP responder, on a
   separate plain-HTTP listener, so G2S hosts and other relying parties see them too. See
   [Publishing revocations](#publishing-revocations-crl-and-ocsp).
+- **Operator approval** (RFC 7030 §4.2.3): per vendor, re-bootstraps or all bootstraps can wait (`202` +
+  `Retry-After`) until an operator approves that device *and key* with `estd approve`, so a cloned factory identity
+  can't silently replace the real machine. See [Operator approval](#operator-approval-estd-approve).
 - **Root CA key rollover** (RFC 7030 §4.1.3): prepare, cutover and retirement, with link certificates served from
   `/cacerts`, machines adopting the new root and later dropping the old one automatically, and estd refusing to retire
   the old root while a machine still depends on it. See
@@ -136,7 +139,8 @@ field reference below.
 | `csr_attrs` | no | Configures the `GET /csrattrs` response; omit entirely for a `204` response |
 | `revocation` | no | CRL + OCSP publishing (`local`, `openssl` backends): `{listen_addr, base_url, crl_validity?, ocsp_validity?, ocsp_responder_cert_file?, ocsp_responder_key_file?, ocsp_signature_algorithm?}` — see [Publishing revocations](#publishing-revocations-crl-and-ocsp) |
 | `ca_rollover` | no | Root key rollover (`local`, `openssl` backends): `{new_ca_cert_file, new_with_old_cert_file, old_with_new_cert_file}`, served from `/cacerts`; the phase follows from `ca_cert_file`. After cutover also `old_ca_cert_file` and `old_ca_key_file` (local) or `old_openssl_config_file` + optional `old_ocsp_responder_*` (openssl) — see [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) |
-| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates) and [Identity profiles](#identity-profiles-generic-and-gsa-g2s) |
+| `vendors` | no | Per-manufacturer factory-certificate trust: `[{id, name?, identity_profile?, gsa_manufacturer_id?, require_approval?, trust_anchor_files, device_metadata_file}]`; `gsa_manufacturer_id` only with `"identity_profile": "gsa-g2s"`; `require_approval` is `"none"` (default), `"rebootstrap"` or `"all"` — see [Vendor bootstrap](#vendor-bootstrap-factory-certificates), [Identity profiles](#identity-profiles-generic-and-gsa-g2s) and [Operator approval](#operator-approval-estd-approve) |
+| `approval` | no | `{retry_after?, validity?}`: the `Retry-After` sent to a held device (default `"1m"`) and how long an approval stays usable (default `"24h"`) |
 
 ### CA backends
 
@@ -464,7 +468,9 @@ Once commissioned, the machine enrolls with its factory identity and gets its **
   OU starting `G2S_`, `PUI_` or `S2S_` is refused: a G2S host's certificate is not the certificate service's. It's stored as `operator/ldevid.crt` and `ldevid-chain.pem`;
   enrolling again is refused (renewal is a separate step).
 - **Refusals are shown with the server's reason** (e.g. `HTTP 403: device is not registered with this operator`).
-  A `202` + `Retry-After` (manual approval, not yet used by estd) is reported as pending and exits with code 3.
+  A `202` + `Retry-After` (held for [operator approval](#operator-approval-estd-approve)) is reported as pending and
+  exits with code 3; `enroll -wait 30m` instead keeps asking, as `Retry-After` says, with the same key, until the
+  request is approved, refused or time runs out.
 
 ### Identity profiles: generic and gsa-g2s
 
@@ -553,6 +559,43 @@ anchor are gone, and only the factory certificate remains. The machine bootstrap
 With the `local` or `openssl` backend and a `revocation` config, these revocations are published as a CRL and via
 OCSP, so other systems that trust the operator's CA (e.g. G2S hosts) can reject a superseded certificate too (next
 section). With the `ejbca` backend they are still known only to estd.
+
+### Operator approval: `estd approve`
+
+A re-bootstrap is exactly what a clone of a machine's factory identity would do: present the factory certificate and
+take over the device's identity, revoking the real machine's certificate. Where that matters, an operator can require
+a person to approve it first, per vendor:
+
+```json
+"vendors": [{"id": "acme", "require_approval": "rebootstrap", ...}, {"id": "kiosk", "require_approval": "all", ...}],
+"approval": {"retry_after": "1m", "validity": "24h"}
+```
+
+- `"rebootstrap"` holds a bootstrap of a device that already has certificates (after a RAM clear, or a clone);
+  `"all"` also holds first bootstraps. `"none"` (the default) holds nothing. Renewals are never held.
+- A held request gets **`202 Accepted` + `Retry-After`** (RFC 7030 §4.2.3) and is recorded in the store
+  (`approvals/`) with the device, the **SHA-256 of the requested public key**, the subject, the client address and
+  whether it's a re-bootstrap; estd logs a `WARN` `bootstrap held for operator approval`. Nothing is issued or revoked
+  yet. The device repeats the request with the same key (`egm enroll` reuses its operator key across attempts).
+- Keys estd would refuse anyway (e.g. RSA-1024) are refused at once (`400`), not queued. A device can have at most 5
+  requests awaiting a decision (each new key is a new request); beyond that it gets `429`.
+
+```bash
+estd approve -config /etc/estd/config.json -list
+estd approve -config /etc/estd/config.json -device acme/AG-000123 -key 6d2a1c4c2fec -comment "RAM clear, TICKET-42"
+estd approve -config /etc/estd/config.json -device kiosk/K-000001 -key ef417a9d -deny -comment "not on the floor plan"
+```
+
+- An approval names the **device and its key** (`-key`: the fingerprint from `-list`, or a unique prefix of at least
+  8 hex digits). It lets exactly that key through, **once**: the record is removed when the certificate is issued, and
+  a second request for the same device with another key — a clone's — stays held. Ask the technician at the machine
+  for the fingerprint, or compare the request's time and address.
+- Approving a re-bootstrap warns that the device's current certificates will be revoked when it enrolls.
+- An approval **lapses** after `approval.validity` (default 24h) if the device doesn't come back for it; its next
+  request waits again. A **denied** request is refused (`403 the operator refused this enrollment request`) from then
+  on; the device can only be reconsidered with a new key.
+- It asks for confirmation (`-yes` skips it) and records who decided (`-by`, default `$USER`) and `-comment`. A
+  running estd picks decisions up at the device's next request; no restart.
 
 ### Publishing revocations: CRL and OCSP
 
@@ -838,8 +881,6 @@ curl -s http://localhost:8080/crl | openssl crl -inform DER -noout -text      # 
 - **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.
-- **Hold re-bootstraps for approval.** An optional policy returning `202` + `Retry-After` for a repeat bootstrap until
-  an operator approves it.
 - **Signed vendor metadata** and **revocation checking of factory certificates** (see
   [Vendor bootstrap](#vendor-bootstrap-factory-certificates)).
 - **An HA store and a tamper-evident audit log** in place of the file store, for production use.

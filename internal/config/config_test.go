@@ -632,3 +632,54 @@ func TestValidate_CARollover(t *testing.T) {
 		t.Fatalf("ca_rollover with ejbca: %v", err)
 	}
 }
+
+func TestValidate_Approval(t *testing.T) {
+	c, f := validLocalConfig(t)
+	vendor := func(policy string) []VendorConfig {
+		return []VendorConfig{{ID: "acme", RequireApproval: policy, TrustAnchorFiles: []string{f}, DeviceMetadataFile: f}}
+	}
+	for _, p := range []string{"", "none", "rebootstrap", "all"} {
+		c.Vendors = vendor(p)
+		if err := c.Validate(); err != nil {
+			t.Errorf("require_approval %q: %v", p, err)
+		}
+	}
+	for _, p := range []string{"All", "first", "yes"} {
+		c.Vendors = vendor(p)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "require_approval") {
+			t.Errorf("require_approval %q: %v, want an error", p, err)
+		}
+	}
+
+	c.Vendors = vendor("all")
+	if got := c.ApprovalValidity(); got != 24*time.Hour {
+		t.Errorf("default validity = %v, want 24h", got)
+	}
+	c.Approval = &ApprovalConfig{Validity: Duration(2 * time.Hour)}
+	if got := c.ApprovalValidity(); got != 2*time.Hour {
+		t.Errorf("validity = %v, want 2h", got)
+	}
+	for name, a := range map[string]ApprovalConfig{
+		"negative retry_after": {RetryAfter: Duration(-time.Second)},
+		"negative validity":    {Validity: Duration(-time.Second)},
+	} {
+		c.Approval = &a
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "approval") {
+			t.Errorf("%s: %v, want an error", name, err)
+		}
+	}
+}
+
+func TestLoad_Approval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(path, []byte(`{"approval": {"retry_after": "30s", "validity": "8h"}, "vendors": [{"id": "acme", "require_approval": "rebootstrap"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Approval == nil || time.Duration(c.Approval.RetryAfter) != 30*time.Second || c.ApprovalValidity() != 8*time.Hour || c.Vendors[0].RequireApproval != "rebootstrap" {
+		t.Errorf("loaded %+v %+v", c.Approval, c.Vendors)
+	}
+}

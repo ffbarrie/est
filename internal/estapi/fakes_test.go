@@ -85,6 +85,16 @@ func (f *fakeStore) ListCertificates(ctx context.Context) ([]*x509.Certificate, 
 	return nil, nil
 }
 
+func (f *fakeStore) CreateApprovalRequest(context.Context, store.ApprovalRequest) error { return nil }
+func (f *fakeStore) ApprovalRequest(context.Context, string) (*store.ApprovalRequest, error) {
+	return nil, nil
+}
+func (f *fakeStore) PutApprovalRequest(context.Context, store.ApprovalRequest) error { return nil }
+func (f *fakeStore) DeleteApprovalRequest(context.Context, string) error             { return nil }
+func (f *fakeStore) ListApprovalRequests(context.Context) ([]store.ApprovalRequest, error) {
+	return nil, nil
+}
+
 // newTestServerWithBackends is newTestServer's counterpart for tests that
 // need to inject a fake CABackend/Store to exercise handler error paths.
 // Client certificates are still trusted via tc, independent of which
