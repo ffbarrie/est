@@ -1067,7 +1067,14 @@ Images are built from the [Dockerfile](Dockerfile) (multi-stage, `CGO_ENABLED=0`
 alongside a `sha-<short-commit>` tag. For the `openssl` CA backend there is a second image with the `openssl`
 package on Debian slim (also uid/gid `65532`), published with the same tags plus `-openssl` (`develop-openssl`,
 `latest-openssl`, …). CI publishes neither unless [scripts/docker-smoke.sh](scripts/docker-smoke.sh) passes: both
-images, run as below, with a simulated slot machine enrolling, renewing and re-bootstrapping against each.
+images, run as below, with a simulated slot machine enrolling, renewing and re-bootstrapping against each. To run it
+yourself against the published images (it needs Go, openssl and curl, and publishes ports 8443, 8080 and 8090 unless
+told otherwise, e.g. when another service holds them):
+
+```bash
+scripts/docker-smoke.sh ghcr.io/ffbarrie/est:develop ghcr.io/ffbarrie/est:develop-openssl
+EST_PORT=18443 CRL_PORT=18080 OBSERVE_PORT=18090 scripts/docker-smoke.sh ghcr.io/ffbarrie/est:develop ghcr.io/ffbarrie/est:develop-openssl
+```
 
 ```bash
 docker pull ghcr.io/ffbarrie/est:develop            # or :develop-openssl
