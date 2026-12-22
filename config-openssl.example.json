@@ -7,7 +7,7 @@
   "ca_backend": "openssl",
   "ca_cert_file": "/etc/estd/ca.crt",
   "openssl_ca": {
-    "config_file": "/etc/estd/openssl-ca/openssl.cnf"
+    "config_file": "/var/lib/estd-ca/openssl.cnf"
   },
 
   "store_dir": "/var/lib/estd",

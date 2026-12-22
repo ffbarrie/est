@@ -177,7 +177,7 @@ backend a timed-out `openssl ca` is killed.
   ```json
   "ca_backend": "openssl",
   "openssl_ca": {
-    "config_file": "/etc/estd/openssl-ca/openssl.cnf"
+    "config_file": "/var/lib/estd-ca/openssl.cnf"
   }
   ```
   See [openssl-ca.example.cnf](openssl-ca.example.cnf) for a fully worked, tested `openssl.cnf` — including the
@@ -185,12 +185,14 @@ backend a timed-out `openssl ca` is killed.
   `ExtKeyUsage` server-controlled (never CSR-derived) while still copying a requested SAN through, the same
   guarantee `LocalCA` provides in Go code. `scripts/gen-dev-certs.sh` also generates a throwaway OpenSSL CA
   directory (`openssl-ca/` + a runtime `config-openssl.json`, distinct from the committed
-  `config-openssl.example.json` above) alongside its usual dev certs, for trying this backend locally.
+  `config-openssl.example.json` above) alongside its usual dev certs, for trying this backend locally. Like its other
+  files it uses the container's paths: the CA directory is `/var/lib/estd-ca` (`dir` in `openssl-ca/openssl.cnf`).
 
-  **Not currently usable with the published Docker image**: the distroless base has no shell, package manager, or
-  `openssl` binary at all (by design — see [Running via Docker](#running-via-docker)), so `ca_backend: "openssl"`
-  will fail `config.Validate()`'s startup check inside that container. Use the `"local"` backend in Docker, or the
-  `openssl` backend when running `estd` directly on a host that has `openssl` installed.
+  **In Docker, use the openssl image** (`ghcr.io/ffbarrie/est:develop-openssl`, or `docker build --target openssl`):
+  the default image is distroless and has no `openssl` binary (by design — see
+  [Running via Docker](#running-via-docker)), so `ca_backend: "openssl"` fails `config.Validate()`'s startup check
+  there. `openssl ca` updates its CA directory (`index.txt`, `serial`, `newcerts/`), so mount that directory
+  read-write, apart from the read-only `/etc/estd`: the examples and `gen-dev-certs.sh` use `/var/lib/estd-ca`.
 - **`"ejbca"`** — signs via [EJBCA's REST API](https://docs.keyfactor.com/ejbca/latest/ejbca-rest-interface) over
   HTTPS, authenticating to EJBCA with a TLS client certificate (the same mechanism EJBCA's own Admin GUI uses,
   mapped to an administrator role with enrollment privileges). Neither `ca_cert_file` nor `ca_key_file` is read in
@@ -1062,12 +1064,16 @@ a different name or key, or an expired link (`internal/estclient/rollover.go`, f
 Images are built from the [Dockerfile](Dockerfile) (multi-stage, `CGO_ENABLED=0`, a distroless
 `nonroot` final image — no shell, no package manager, runs as uid/gid `65532`) and published to
 `ghcr.io/ffbarrie/est` on every merge to `develop` (tag `develop`) and `main` (tags `latest` and `main`), always
-alongside a `sha-<short-commit>` tag.
+alongside a `sha-<short-commit>` tag. For the `openssl` CA backend there is a second image with the `openssl`
+package on Debian slim (also uid/gid `65532`), published with the same tags plus `-openssl` (`develop-openssl`,
+`latest-openssl`, …). CI publishes neither unless [scripts/docker-smoke.sh](scripts/docker-smoke.sh) passes: both
+images, run as below, with a simulated slot machine enrolling, renewing and re-bootstrapping against each.
 
 ```bash
-docker pull ghcr.io/ffbarrie/est:develop
+docker pull ghcr.io/ffbarrie/est:develop            # or :develop-openssl
 # or build locally:
 docker build -t estd:dev .
+docker build --target openssl -t estd:openssl .
 ```
 
 The image expects config and certs mounted **read-only** at `/etc/estd/` (matching `config.example.json`'s layout)
@@ -1092,6 +1098,14 @@ docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \
   -v "$(pwd)/.devcerts:/etc/estd:ro" \
   -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
   ghcr.io/ffbarrie/est:develop
+
+# or with the openssl CA: the openssl image, its CA directory read-write, and the other config
+docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd)/.devcerts:/etc/estd:ro" \
+  -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
+  -v "$(pwd)/.devcerts/openssl-ca:/var/lib/estd-ca:rw" \
+  ghcr.io/ffbarrie/est:develop-openssl -config /etc/estd/config-openssl.json
 
 # from another terminal:
 curl --cacert ./.devcerts/server.crt https://localhost:8443/.well-known/est/cacerts

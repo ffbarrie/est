@@ -359,6 +359,13 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   certificate check in the client, set by `egm -clock OFFSET` before the command (`cli.Program.open`); the client keeps
   its own offset parser (no shared code with estd). `findStranded` checks a certificate not yet valid at its
   `NotBefore`, so certificates dated ahead don't stop estd from starting once the clock is back.
+- **Two images from one Dockerfile.** The default (last) stage is distroless `nonroot`, no shell and no openssl; the
+  `openssl` stage (`--target openssl`) is Debian slim with the `openssl` package only, also uid/gid 65532, for
+  `ca_backend: "openssl"`, published with an `-openssl` tag suffix. Keep the default image distroless: don't add tools
+  to it. The openssl CA directory is state, mounted read-write at `/var/lib/estd-ca` (config stays read-only in
+  `/etc/estd`). CI's `docker-smoke` job builds both and runs `scripts/docker-smoke.sh` (the gen-dev-certs.sh
+  `docker run` hints, then `egm` enroll, renew and re-bootstrap, and the CRL) before anything is published; keep the
+  hints, the README and that script in step.
 - **`scripts/gen-dev-certs.sh` builds the vendor and machines with `cmd/vendorca` and
   `cmd/egm`** (needs Go). The operator side gets copies of what it would receive
   (`vendors/acme-root.crt`, `vendors/acme-devices.json`), never the vendor's PKI dir.

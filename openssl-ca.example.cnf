@@ -3,11 +3,11 @@
 #
 # Before first use, initialize the CA directory this file points at:
 #
-#   mkdir -p /etc/estd/openssl-ca/newcerts
-#   touch /etc/estd/openssl-ca/index.txt
-#   echo "unique_subject = no" > /etc/estd/openssl-ca/index.txt.attr
-#   echo 1000 > /etc/estd/openssl-ca/serial
-#   echo 01 > /etc/estd/openssl-ca/crlnumber      # for revocation publishing (CRL)
+#   mkdir -p /var/lib/estd-ca/newcerts
+#   touch /var/lib/estd-ca/index.txt
+#   echo "unique_subject = no" > /var/lib/estd-ca/index.txt.attr
+#   echo 1000 > /var/lib/estd-ca/serial
+#   echo 01 > /var/lib/estd-ca/crlnumber      # for revocation publishing (CRL)
 #
 # ...and provide your own CA certificate/key at the `certificate`/`private_key`
 # paths below (openssl req -x509 ..., or an existing CA's materials).
@@ -34,7 +34,7 @@
 default_ca = est_ca
 
 [est_ca]
-dir             = /etc/estd/openssl-ca
+dir             = /var/lib/estd-ca
 database        = $dir/index.txt
 serial          = $dir/serial
 # Needed by `openssl ca -gencrl`, which estd runs when "revocation" is
