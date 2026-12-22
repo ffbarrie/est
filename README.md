@@ -15,18 +15,55 @@ The CA behind `estd` is pluggable, selected at runtime by one config field (`ca_
 built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's REST API. See
 [CA backends](#ca-backends).
 
-**Contents:** [Status](#status) · [Build & test](#build--test) · [Running it](#running-it) ·
-[CA backends](#ca-backends) · [Vendor bootstrap](#vendor-bootstrap-factory-certificates) ·
+**Contents:** [Quick start](#quick-start) · [Status](#status) · [Build & test](#build--test) ·
+[Running it](#running-it) · [CA backends](#ca-backends) ·
+[Watching estd](#watching-estd-observe-and-estd-watch) ·
+[Development build](#development-build-forcing-failures-resetting-devices-moving-the-clock) ·
+[Vendor bootstrap](#vendor-bootstrap-factory-certificates) ·
+[Signed vendor metadata](#signed-vendor-metadata) ·
+[Factory certificate revocation](#factory-certificate-revocation-crl_file) ·
 [Simulating the factory floor](#simulating-the-factory-floor-vendorca-and-egm) ·
 [Generic devices](#generic-devices-device) ·
 [Commissioning](#commissioning-on-the-casino-floor-egm-cacerts) ·
 [Bootstrap enrollment](#bootstrap-enrollment-egm-enroll) ·
 [Identity profiles](#identity-profiles-generic-and-gsa-g2s) ·
 [Renewal and RAM clear](#renewal-and-ram-clear-egm-reenroll-egm-ram-clear) ·
+[Operator approval](#operator-approval-estd-approve) ·
 [Publishing revocations](#publishing-revocations-crl-and-ocsp) ·
 [Revoking certificates](#revoking-certificates-estd-revoke) ·
 [Root CA key rollover](#root-ca-key-rollover-estd-rollover-egm-cacerts-update) · [Docker](#running-via-docker) ·
 [Future work](#future-work) · [Architecture](#architecture)
+
+## Quick start
+
+The fastest way to see EST work end to end: estd in Docker with throwaway dev certificates, and a simulated slot
+machine that commissions, enrolls and renews against it. It needs Docker, Go and openssl.
+
+```bash
+scripts/gen-dev-certs.sh ./.devcerts          # a dev CA, estd's config, a vendor and two slot machines
+docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd)/.devcerts:/etc/estd:ro" -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
+  ghcr.io/ffbarrie/est:develop
+```
+
+Open <http://localhost:8090/> to watch each request as estd checks it. Then, in another terminal, be the machine:
+
+```bash
+go build -o egm ./cmd/egm
+M=.devcerts/machines/AG-000123
+FP=$(openssl x509 -in .devcerts/ca.crt -noout -fingerprint -sha256 | cut -d= -f2)
+./egm cacerts -dir $M -server https://localhost:8443 -fingerprint "$FP"   # trust the operator's CA
+./egm enroll -dir $M                                                      # bootstrap with the factory identity
+./egm reenroll -dir $M                                                    # renew, with a new key
+./egm status -dir $M
+```
+
+From there: [the openssl CA image and Docker details](#running-via-docker), the
+[development build](#development-build-forcing-failures-resetting-devices-moving-the-clock) for forcing failures,
+resetting the machine and moving the clock, and the [factory floor](#simulating-the-factory-floor-vendorca-and-egm)
+for how the vendor and machines were made. If ports 8443, 8080 or 8090 are taken, change the host side of each `-p`
+(e.g. `-p 18443:8443`) and the URLs to match.
 
 ## Status
 
@@ -63,6 +100,10 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
 - **Watching requests live:** an optional local web page and `estd watch` in a terminal show every EST request as
   the series of checks estd made, with each outcome and the certificates involved. See
   [Watching estd](#watching-estd-observe-and-estd-watch).
+- **Development build:** a separate build (`-tags estddev`) adds tools for developing clients: forcing failures
+  (refusals, `202` pending, delays, dropped connections), resetting a device so it bootstraps as if new, and a clock
+  that can be moved to try certificate expiry and renewal (the simulated machine has its own, `egm -clock`). See
+  [Development build](#development-build-forcing-failures-resetting-devices-moving-the-clock).
 - **Operator approval** (RFC 7030 §4.2.3): per vendor, re-bootstraps or all bootstraps can wait (`202` +
   `Retry-After`) until an operator approves that device *and key* with `estd approve`, so a cloned factory identity
   can't silently replace the real machine. See [Operator approval](#operator-approval-estd-approve).
@@ -84,6 +125,9 @@ built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's R
   interface, with no HTTP-layer changes.
 - **Storage:** issued certificates, CSRs, a per-device certificate index and revocation records are written to local
   files (see `internal/store`) — a deliberate placeholder, expected to be swapped for something heavier later.
+- **Containers:** two images, both running as a non-root user: the default (distroless, local or EJBCA CA) and one
+  with `openssl` for the openssl CA. CI publishes them only after a smoke test runs a simulated machine against each.
+  See [Running via Docker](#running-via-docker).
 
 Relevant RFCs, in the order they matter here: RFC 7030 (the base EST spec), RFC 8951 (clarifies base64 encoding and
 retires the `Content-Transfer-Encoding` header), RFC 9908 (clarifies and extends the `/csrattrs` response format).
@@ -95,7 +139,13 @@ go build ./...
 go test ./... -race
 gofmt -l .   # should print nothing
 go vet ./...
+# the development build has its own code and tests:
+go vet -tags estddev ./...
+go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi ./internal/devreset ./internal/devclock ./internal/store ./internal/ca/openssl
 ```
+
+CI runs all of these, the fuzzers below, and [scripts/docker-smoke.sh](scripts/docker-smoke.sh) against both Docker
+images (see [Running via Docker](#running-via-docker)).
 
 ### Fuzzing
 
@@ -287,19 +337,28 @@ plain HTTP with **no authentication yet**, so it defaults to this machine only. 
 of the container's interfaces (`"listen": "0.0.0.0:8090"`, as the dev configs do) and publish the port to the host's
 localhost only: `docker run -p 127.0.0.1:8090:8090 …`.
 
-## Forcing failures (development build only)
+## Development build: forcing failures, resetting devices, moving the clock
 
-To see how a client copes when things go wrong, a **development build** of estd can be told to answer EST requests
-with a failure instead of handling them. It is a separate build, so a production estd can't do this at all:
+For developing and trying clients, a **development build** of estd adds three tools on top of the observation page:
+it can answer requests with failures on purpose, forget a device so it bootstraps as if new, and run on a clock moved
+ahead (or back) to try certificate expiry. It is a separate build, so a production estd can't do any of this:
 
 ```sh
 go build -tags estddev -o estd ./cmd/estd                 # or, for a container:
 docker build --build-arg BUILD_TAGS=estddev -t estd:dev .
+docker build --build-arg BUILD_TAGS=estddev --target openssl -t estd:dev-openssl .   # with the openssl CA
 ```
 
-It logs `DEVELOPMENT BUILD of estd … Never run this build in production.` at startup. Rules are managed on the
-observation listener (so `observe` must be configured): from the **Development** tab of the web page, which only
-appears on a development build, or with `estd fail`:
+It logs `DEVELOPMENT BUILD of estd … Never run this build in production.` at startup. The tools are used through the
+observation listener, so `observe` must be configured: on the web page's **Development** tab (shown only on a
+development build, with a red DEVELOPMENT BUILD badge), or with the commands `estd fail`, `estd reset` and
+`estd clock`. Each takes `-url` (default `http://127.0.0.1:8090`) and, against a production estd, says that estd isn't
+a development build. Everything they set is in memory, except a reset, which deletes files.
+
+### Forcing failures
+
+To see how a client copes when things go wrong, estd can be told to answer EST requests with a failure instead of
+handling them, from the Development tab or with `estd fail`:
 
 ```sh
 estd fail add -action pending -endpoint simpleenroll -device AG-000123 -retry-after 10s -times 2
@@ -320,13 +379,12 @@ estd fail clear [-id N]                                   # without -id: remove 
 A rule can be limited to one endpoint (`cacerts`, `simpleenroll`, `simplereenroll`, `csrattrs`) and one
 device (the serialNumber in its client certificate), and to `-times N` requests (0: until removed). The first matching
 rule applies. Each forced failure shows in the request's ladder as a ✗ `forced failure` step naming the rule, and in
-estd's log. Rules are kept in memory only, so a restart clears them; `estd fail` uses `-url http://127.0.0.1:8090`
-unless told otherwise, and against a production estd it says that estd isn't a development build.
+estd's log. Rules are kept in memory only, so a restart clears them.
 
 Clients may retry a GET by themselves after a dropped connection (Go's HTTP client does, for `/cacerts`), so a `drop`
 rule on `cacerts` with `-times 1` may go unnoticed: use `-times 2` or leave it until removed.
 
-## Resetting a device (development build only)
+### Resetting a device
 
 To run a machine's first bootstrap again without the re-bootstrap path (which revokes its earlier certificates), the
 development build can forget a device: everything estd keeps for it — its CSRs, certificates, revocation records,
@@ -344,7 +402,7 @@ egm ram-clear -dir machines/AG-000123 -yes    # then commission and enroll the m
 The **Development** tab of the page lists the same devices with a **Reset** button, which shows what will go and asks
 first. This can't be undone, and estd's log records each reset.
 
-## Moving the clock (development build only)
+### Moving the clock
 
 To try certificate expiry and renewal without waiting a year, a development build's clock can be moved. It keeps
 running, shifted from the real time by an offset: client certificates are checked at its time (so an expired one fails
@@ -1127,6 +1185,9 @@ docker exec estd /usr/local/bin/estd watch                                     #
   [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
   REST revoke; EJBCA publishes CRLs and answers OCSP itself.
 - **An HA store and a tamper-evident audit log** in place of the file store, for production use.
+- **Access control for the observation listener.** The page, the event stream and the development build's tools are
+  plain HTTP with no authentication, so the listener defaults to this machine only (and to the host's localhost when
+  published from a container). Who may watch estd in production, and how, is still open.
 
 ## Architecture
 

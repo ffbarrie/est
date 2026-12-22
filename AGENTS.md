@@ -30,10 +30,18 @@ function (bytes in, values out) so it can be fuzzed without HTTP or files. Asser
 
 There is no `Makefile` — the above are the actual commands, run directly.
 
-Manual end-to-end verification (mTLS, real certs): `scripts/gen-dev-certs.sh` generates
-a test CA, server and client certs, a simulated vendor and two machines; then exercise `/cacerts`,
-`/simpleenroll`, and `/simplereenroll` with `curl --cert/--key/--cacert`. See git
-history / PR description for the exact recipe if you need to redo this by hand.
+The development build has its own code and tests (`-tags estddev`; see "Forced failures" below):
+
+```bash
+go vet -tags estddev ./...
+go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi ./internal/devreset ./internal/devclock ./internal/store ./internal/ca/openssl
+```
+
+End-to-end verification (mTLS, real certs): `scripts/gen-dev-certs.sh` generates a test CA, server and client
+certs, a simulated vendor and two machines, plus configs for the local and openssl CAs; drive a machine with
+`cmd/egm` (`cacerts`, `enroll`, `reenroll`, `ram-clear`, as in the README's Quick start) and watch it on the
+observation page or with `estd watch`. `scripts/docker-smoke.sh` does exactly that against both Docker images
+(CI runs it before publishing; `EST_PORT`/`CRL_PORT`/`OBSERVE_PORT` move its host ports).
 
 ## Layout
 
