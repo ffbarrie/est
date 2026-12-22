@@ -118,7 +118,10 @@ internal/egm/           the GSA G2S EGM Profile: EGM ID, CN=<EGM ID>, OU=G2S_egm
   `internal/ca/openssl`, which *is* verified against the real `openssl` binary. It
   also generates a random one-time username/password per enrollment — documented as
   an assumption about the operator's EJBCA End Entity Profile allowing ad hoc
-  credentials, not a universal guarantee.
+  credentials, not a universal guarantee. A verified EJBCA integration is milestone 2
+  (decided with the user); `docs/ejbca-future-work.md` has the options and the plan
+  (diagnose the REST path, else a CMP backend running `openssl cmp` in RA mode with
+  an HMAC secret). Keep that document current as the work proceeds.
 - **Certificate template fields that affect trust are always server-controlled,
   never taken from the CSR**: `BasicConstraints`/`IsCA`, `KeyUsage`, `ExtKeyUsage`.
   A client-supplied CSR must never be able to request `CA:true` or arbitrary EKUs.

@@ -303,7 +303,8 @@ backend a timed-out `openssl ca` is killed.
   the mock-verified request/response handling as a correct, spec-conformant starting point, but validate the
   mTLS-authentication path itself against your own deployment before relying on it — it may need an EJBCA
   Enterprise instance, a differently configured connector, or (as one other project independently found against
-  the same EJBCA Community instance) an entirely different auth mechanism such as CMP with HMAC.
+  the same EJBCA Community instance) an entirely different auth mechanism such as CMP with HMAC. Making it work is
+  milestone 2: see [docs/ejbca-future-work.md](docs/ejbca-future-work.md).
 
 `csr_attrs` supports two mechanisms, and both are documented in `config.example.json`:
 
@@ -1200,9 +1201,14 @@ docker exec estd /usr/local/bin/estd watch                                     #
 
 ## Future work
 
-- **Revocation for the `ejbca` backend.** Done for `local` and `openssl` (see
-  [Publishing revocations](#publishing-revocations-crl-and-ocsp)). EJBCA would implement the `ca.Revoker` hook with its
-  REST revoke; EJBCA publishes CRLs and answers OCSP itself.
+Milestone 1 (EST end to end with the `local` and `openssl` CAs, the device side, observation, the development tools
+and the [guided tour](#guided-tour)) is done. Milestone 2:
+
+- **A verified EJBCA integration.** The `ejbca` backend is tested against a mock only, and a real EJBCA Community
+  refused its client-certificate authentication. [docs/ejbca-future-work.md](docs/ejbca-future-work.md) records what
+  was tried, what EJBCA Community offers (CMP with a shared secret, but no EST), and the plan: diagnose the REST path
+  first, then, if needed, a CMP backend that runs `openssl cmp`. It includes revocation in EJBCA (the `ca.Revoker`
+  hook), which `local` and `openssl` already have.
 - **An HA store and a tamper-evident audit log** in place of the file store, for production use.
 - **Access control for the observation listener.** The page, the event stream and the development build's tools are
   plain HTTP with no authentication, so the listener defaults to this machine only (and to the host's localhost when
