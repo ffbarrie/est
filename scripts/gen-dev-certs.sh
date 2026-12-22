@@ -256,9 +256,12 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
 EOF
 
 echo "Done. Try it with Docker (default local, crypto/x509-based CA backend; port 8080 serves"
-echo "the CRL and OCSP responder; port 8090, published to this machine only, the observation page):"
+echo "the CRL and OCSP responder; port 8090, published to this machine only, the observation page)."
+echo "--user runs estd as you, so it can read the private keys above (readable by you only) and"
+echo "write $OUT_DIR/data:"
 echo
 echo "  docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \\"
+echo '    --user "$(id -u):$(id -g)" \'
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop"
@@ -267,6 +270,7 @@ echo "...or with the openssl-backed CA (config-openssl.json + openssl-ca/, gener
 echo "config.json above), overriding the default config path:"
 echo
 echo "  docker run --rm --name estd -p 8443:8443 -p 127.0.0.1:8090:8090 \\"
+echo '    --user "$(id -u):$(id -g)" \'
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop -config /etc/estd/config-openssl.json"

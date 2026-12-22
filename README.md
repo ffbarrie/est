@@ -1081,11 +1081,14 @@ mkdir -p ./data && chown 65532:65532 ./data   # or: chmod a+rwX ./data for a qui
 For a quick local try with throwaway dev certs, [scripts/gen-dev-certs.sh](scripts/gen-dev-certs.sh) generates a
 test CA, server cert, and client cert (the same recipe used to verify every change to this server), a simulated vendor
 with two machines (see [Vendor bootstrap](#vendor-bootstrap-factory-certificates); requires Go), plus a matching
-`config.json`:
+`config.json`. Its private keys are readable by you only (mode 0600), so run the container as you with `--user`
+rather than as the image's uid 65532, which couldn't read them on Linux (Docker Desktop on macOS and Windows maps
+file ownership itself; `--user` does no harm there):
 
 ```bash
 scripts/gen-dev-certs.sh ./.devcerts
 docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \
+  --user "$(id -u):$(id -g)" \
   -v "$(pwd)/.devcerts:/etc/estd:ro" \
   -v "$(pwd)/.devcerts/data:/var/lib/estd:rw" \
   ghcr.io/ffbarrie/est:develop
