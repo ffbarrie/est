@@ -1,2 +1,9 @@
 .metadata/
 .claude/settings.local.json
+.devcerts/
+# Binaries built in the repo root by the README (go build -o estd ./cmd/estd, ...)
+/estd
+/egm
+/device
+/vendorca
+.demo/

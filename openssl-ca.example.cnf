@@ -1,0 +1,82 @@
+# Example openssl.cnf for the openssl-backed CABackend (internal/ca/openssl),
+# selected via "ca_backend": "openssl" in config.json (see config.example.json).
+#
+# Before first use, initialize the CA directory this file points at:
+#
+#   mkdir -p /var/lib/estd-ca/newcerts
+#   touch /var/lib/estd-ca/index.txt
+#   echo "unique_subject = no" > /var/lib/estd-ca/index.txt.attr
+#   echo 1000 > /var/lib/estd-ca/serial
+#   echo 01 > /var/lib/estd-ca/crlnumber      # for revocation publishing (CRL)
+#
+# ...and provide your own CA certificate/key at the `certificate`/`private_key`
+# paths below (openssl req -x509 ..., or an existing CA's materials).
+#
+# The est_extensions section below is not just an example — its two
+# properties together are load-bearing for safe operation and were verified
+# empirically before this file was written:
+#
+#   1. copy_extensions = copy   lets a CSR's requested SAN (subjectAltName)
+#      be copied into the issued certificate.
+#   2. The [est_extensions] section explicitly fixes basicConstraints,
+#      keyUsage, and extendedKeyUsage.
+#
+# Because (2) explicitly sets those three extensions, (1)'s copy_extensions
+# can NEVER override them with whatever a CSR requests — a CSR that smuggles
+# basicConstraints=CA:TRUE via its extensionRequest attribute is issued with
+# CA:FALSE regardless (internal/ca/openssl's tests include this exact
+# adversarial case). Do not remove any of the three fixed extensions below,
+# and do not set copy_extensions to anything other than "copy" (in
+# particular, never "copyall", which would let CSR-requested extensions not
+# already fixed here take effect unconstrained).
+
+[ca]
+default_ca = est_ca
+
+[est_ca]
+dir             = /var/lib/estd-ca
+database        = $dir/index.txt
+serial          = $dir/serial
+# Needed by `openssl ca -gencrl`, which estd runs when "revocation" is
+# configured; openssl increments it on every CRL.
+crlnumber       = $dir/crlnumber
+new_certs_dir   = $dir/newcerts
+certificate     = $dir/ca.crt
+private_key     = $dir/ca.key
+default_md      = sha256
+default_days    = 365
+policy          = est_policy
+copy_extensions = copy
+x509_extensions = est_extensions
+
+[est_policy]
+# "supplied" means the CSR's value is used as-is; "match"/"optional" are
+# also available per openssl-ca(1) but aren't needed for a typical EST
+# deployment where clients supply their own identifying fields.
+commonName             = supplied
+organizationName       = optional
+# Keep the OU: with the GSA profile it is the role (OU=G2S_egm for an EGM),
+# which the CA must not change (GSA Network & Security Specification v2.1
+# §2.6.4.2). estd refuses unregistered OUs before openssl sees the CSR.
+organizationalUnitName = optional
+countryName            = optional
+# Keeps a device serial number (subject serialNumber, OID 2.5.4.5) in the
+# issued certificate. Vendor bootstrap enrollment requires the CSR to carry
+# it, and /simplereenroll compares it, so a policy that dropped it would
+# break re-enrollment of devices enrolled with a factory certificate.
+serialNumber           = optional
+
+[est_extensions]
+# These three lines are the server-controlled guarantee described above —
+# never derived from the CSR, regardless of copy_extensions.
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+# Add serverAuth for devices that are also TLS servers, such as GSA G2S EGMs
+# (their hosts call them; GSA §2.5 recommends both).
+extendedKeyUsage = clientAuth
+# With "revocation" configured in estd, tell relying parties where to check
+# revocation: estd's revocation listener (its revocation.base_url). openssl,
+# not estd, builds these certificates, so these URLs live here. Drop the OCSP
+# line if no delegated OCSP responder is configured.
+#crlDistributionPoints = URI:http://est.casino.example:8080/crl
+#authorityInfoAccess = OCSP;URI:http://est.casino.example:8080/ocsp

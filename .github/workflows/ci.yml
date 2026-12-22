@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test ./... -race
+
+      # The development build (forced failures, device reset, fake clock) is estd with
+      # -tags estddev.
+      - name: Vet, build and test the development build
+        run: |
+          go vet -tags estddev ./...
+          go build -tags estddev ./cmd/estd
+          go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi ./internal/devreset ./internal/store ./internal/ca/openssl ./internal/devclock
+
+      # The guided tour (README "Guided tour") with both CAs, without
+      # pausing: it fails if any step stops working.
+      - name: Guided tour
+        run: |
+          scripts/demo.sh -auto
+          scripts/demo.sh -auto -backend openssl
+
+  # A short fuzzing pass over the parsers that take attacker-controlled
+  # input (issue #6). The seed corpora already run as ordinary tests in
+  # build-and-test; this explores beyond them, 20 seconds per target. Go
+  # fuzzes one target per invocation, hence the matrix. A failing input is
+  # uploaded as an artifact: drop it into the package's testdata/fuzz/ and
+  # it becomes a permanent regression test.
+  fuzz:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./internal/revocation, name: FuzzOCSPResponse }
+          - { pkg: ./internal/revocation, name: FuzzOCSPGet }
+          - { pkg: ./internal/revocation, name: FuzzRequestNonce }
+          - { pkg: ./internal/estapi, name: FuzzDecodeCSRBytes }
+          - { pkg: ./internal/estclient, name: FuzzParseCACertsBody }
+          - { pkg: ./internal/estclient, name: FuzzAcceptEnrollResponse }
+          - { pkg: ./internal/estclient, name: FuzzFindNewAnchors }
+          - { pkg: ./internal/estclient, name: FuzzDecodeCertsOnly }
+          - { pkg: ./internal/pkcs7, name: FuzzDecodeCertsOnly }
+          - { pkg: ./internal/devices, name: FuzzParseMetadata }
+          - { pkg: ./internal/devices, name: FuzzVerifySignedMetadata }
+          - { pkg: ./internal/devices, name: FuzzParseFactoryCRLs }
+          - { pkg: ./internal/vendorpki, name: FuzzSign }
+    name: fuzz (${{ matrix.target.name }} ${{ matrix.target.pkg }})
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz
+        run: go test -run='^$' -fuzz='^${{ matrix.target.name }}$' -fuzztime=20s ${{ matrix.target.pkg }}
+
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure-${{ matrix.target.name }}-${{ strategy.job-index }}
+          path: ${{ matrix.target.pkg }}/testdata/fuzz/
+          if-no-files-found: ignore
+
+  # Both images (default and openssl), run as the gen-dev-certs.sh hints
+  # say, with a simulated slot machine enrolling, renewing and
+  # re-bootstrapping against each (scripts/docker-smoke.sh). Nothing is
+  # published unless this passes.
+  docker-smoke:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the default image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: estd:smoke
+
+      - name: Build the openssl image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: openssl
+          load: true
+          tags: estd:smoke-openssl
+
+      - name: Smoke test
+        run: scripts/docker-smoke.sh estd:smoke estd:smoke-openssl
+
+  docker-build:
+    needs: [build-and-test, docker-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/ffbarrie/est
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix=sha-,format=short
+
+      - name: Build (and push on merge to develop/main)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # The openssl image (Dockerfile target "openssl", for ca_backend
+      # "openssl"): the same tags with an -openssl suffix, e.g.
+      # develop-openssl, latest-openssl.
+      - name: Compute openssl image tags
+        id: meta-openssl
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/ffbarrie/est
+          flavor: |
+            suffix=-openssl,onlatest=true
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix=sha-,format=short
+
+      - name: Build the openssl image (and push on merge to develop/main)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: openssl
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta-openssl.outputs.tags }}
+          labels: ${{ steps.meta-openssl.outputs.labels }}

@@ -1,0 +1,22 @@
+{
+  "listen_addr": "0.0.0.0:8443",
+  "server_cert_file": "/etc/estd/server.crt",
+  "server_key_file": "/etc/estd/server.key",
+  "client_ca_files": ["/etc/estd/ca.crt"],
+
+  "ca_backend": "openssl",
+  "ca_cert_file": "/etc/estd/ca.crt",
+  "openssl_ca": {
+    "config_file": "/var/lib/estd-ca/openssl.cnf"
+  },
+
+  "store_dir": "/var/lib/estd",
+  "cert_validity": "8760h",
+
+  "revocation": {
+    "listen_addr": ":8080",
+    "base_url": "http://est.casino.example:8080",
+    "ocsp_responder_cert_file": "/etc/estd/ocsp-responder.crt",
+    "ocsp_responder_key_file": "/etc/estd/ocsp-responder.key"
+  }
+}

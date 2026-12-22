@@ -1,0 +1,64 @@
+{
+  "listen_addr": "0.0.0.0:8443",
+  "server_cert_file": "/etc/estd/server.crt",
+  "server_key_file": "/etc/estd/server.key",
+  "client_ca_files": ["/etc/estd/ca.crt"],
+
+  "ca_backend": "local",
+  "ca_cert_file": "/etc/estd/ca.crt",
+  "ca_key_file": "/etc/estd/ca.key",
+  "issued_ext_key_usage": ["clientAuth", "serverAuth"],
+
+  "store_dir": "/var/lib/estd",
+  "cert_validity": "8760h",
+
+  "revocation": {
+    "listen_addr": ":8080",
+    "base_url": "http://est.casino.example:8080",
+    "crl_validity": "24h",
+    "ocsp_validity": "1h",
+    "ocsp_signature_algorithm": "sha1"
+  },
+
+  "operator_id": "dev-casino",
+  "vendors": [
+    {
+      "id": "acme",
+      "name": "Acme Gaming",
+      "identity_profile": "gsa-g2s",
+      "gsa_manufacturer_id": "ACM",
+      "require_signed_metadata": true,
+      "trust_anchor_files": ["/etc/estd/vendors/acme-root.crt"],
+      "device_metadata_file": "/etc/estd/vendors/acme-devices.json"
+    }
+  ],
+
+  "csr_attrs": {
+    "challenge_password": false,
+    "key_algorithm": {
+      "oid": "1.2.840.10045.2.1",
+      "curve_oid": "1.3.132.0.34"
+    },
+    "required_extensions": [
+      {
+        "oid": "2.5.29.17",
+        "critical": true,
+        "value_hex": "3009820777772e636f6d"
+      }
+    ],
+    "extra_oids": ["1.2.840.10045.4.3.3"],
+    "template": {
+      "subject": [
+        {"oid": "2.5.4.3"},
+        {"oid": "2.5.4.11", "value": "myDept"}
+      ],
+      "key_type": {
+        "oid": "1.2.840.10045.2.1",
+        "curve_oid": "1.2.840.10045.3.1.7"
+      },
+      "extensions": [
+        {"oid": "2.5.29.17"}
+      ]
+    }
+  }
+}
