@@ -41,7 +41,10 @@ End-to-end verification (mTLS, real certs): `scripts/gen-dev-certs.sh` generates
 certs, a simulated vendor and two machines, plus configs for the local and openssl CAs; drive a machine with
 `cmd/egm` (`cacerts`, `enroll`, `reenroll`, `ram-clear`, as in the README's Quick start) and watch it on the
 observation page or with `estd watch`. `scripts/docker-smoke.sh` does exactly that against both Docker images
-(CI runs it before publishing; `EST_PORT`/`CRL_PORT`/`OBSERVE_PORT` move its host ports).
+(CI runs it before publishing; `EST_PORT`/`CRL_PORT`/`OBSERVE_PORT` move its host ports). `scripts/demo.sh` is the
+guided tour (README "Guided tour"): it runs the development build natively, rewriting gen-dev-certs.sh's container
+paths, and narrates each step; CI runs it with `-auto` for both CAs, so a change to a command's flags or output
+that breaks a step fails CI. Keep its explanations true when behaviour changes.
 
 ## Layout
 

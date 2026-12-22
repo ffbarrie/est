@@ -46,6 +46,13 @@ jobs:
           go build -tags estddev ./cmd/estd
           go test -tags estddev -race ./cmd/estd ./internal/faults ./internal/estapi ./internal/devreset ./internal/store ./internal/ca/openssl ./internal/devclock
 
+      # The guided tour (README "Guided tour") with both CAs, without
+      # pausing: it fails if any step stops working.
+      - name: Guided tour
+        run: |
+          scripts/demo.sh -auto
+          scripts/demo.sh -auto -backend openssl
+
   # A short fuzzing pass over the parsers that take attacker-controlled
   # input (issue #6). The seed corpora already run as ordinary tests in
   # build-and-test; this explores beyond them, 20 seconds per target. Go

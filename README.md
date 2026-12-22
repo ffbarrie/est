@@ -15,7 +15,7 @@ The CA behind `estd` is pluggable, selected at runtime by one config field (`ca_
 built on `crypto/x509`; one that shells out to a real `openssl ca`; or EJBCA's REST API. See
 [CA backends](#ca-backends).
 
-**Contents:** [Quick start](#quick-start) · [Status](#status) · [Build & test](#build--test) ·
+**Contents:** [Quick start](#quick-start) · [Guided tour](#guided-tour) · [Status](#status) · [Build & test](#build--test) ·
 [Running it](#running-it) · [CA backends](#ca-backends) ·
 [Watching estd](#watching-estd-observe-and-estd-watch) ·
 [Development build](#development-build-forcing-failures-resetting-devices-moving-the-clock) ·
@@ -64,6 +64,25 @@ From there: [the openssl CA image and Docker details](#running-via-docker), the
 resetting the machine and moving the clock, and the [factory floor](#simulating-the-factory-floor-vendorca-and-egm)
 for how the vendor and machines were made. If ports 8443, 8080 or 8090 are taken, change the host side of each `-p`
 (e.g. `-p 18443:8443`) and the URLs to match.
+
+## Guided tour
+
+To learn how EST works step by step, [scripts/demo.sh](scripts/demo.sh) plays a slot machine's life against estd,
+pausing before each step to say what is about to happen, which part of RFC 7030 it is, and what to look for on the
+observation page. It needs Go, openssl and curl (no Docker): it builds the development build of estd and `egm`, sets
+everything up in `./.demo` and runs estd on this machine until the tour ends.
+
+```bash
+scripts/demo.sh                     # then open http://127.0.0.1:8090/ beside the terminal
+scripts/demo.sh -backend openssl    # the same with estd's openssl CA
+```
+
+The steps: commissioning (`/cacerts` and the fingerprint), a genuine machine refused because it wasn't shipped to
+this casino, bootstrap with the factory certificate, renewal, the CA down (`503` + `Retry-After`), the answer lost
+after a certificate was issued, a RAM clear held for operator approval (`202`) that revokes the old certificates,
+a certificate that expired before renewal (estd's clock moved a year ahead), and a device reset back to a first
+bootstrap. Ctrl-C stops it at any time; `-auto` runs it without pausing (CI does, with both CAs), and
+`EST_PORT`/`CRL_PORT`/`OBSERVE_PORT` move its ports.
 
 ## Status
 
