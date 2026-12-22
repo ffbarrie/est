@@ -181,7 +181,10 @@ cat > "$OPENSSL_CA_DIR/openssl.cnf" <<EOF
 default_ca = est_ca
 
 [est_ca]
-dir             = $OPENSSL_CA_DIR
+# Where the CA directory is inside the container (mounted read-write
+# there: openssl ca updates it). To run estd outside Docker, change it to
+# $OPENSSL_CA_DIR.
+dir             = /var/lib/estd-ca
 database        = \$dir/index.txt
 serial          = \$dir/serial
 crlnumber       = \$dir/crlnumber
@@ -239,7 +242,7 @@ cat > "$OUT_DIR/config-openssl.json" <<EOF
   "cert_validity": "8760h",
   "ca_backend": "openssl",
   "openssl_ca": {
-    "config_file": "/etc/estd/openssl-ca/openssl.cnf"
+    "config_file": "/var/lib/estd-ca/openssl.cnf"
   },
   "revocation": {
     "listen_addr": "0.0.0.0:8080",
@@ -267,18 +270,21 @@ echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
 echo "    ghcr.io/ffbarrie/est:develop"
 echo
 echo "...or with the openssl-backed CA (config-openssl.json + openssl-ca/, generated alongside"
-echo "config.json above), overriding the default config path:"
+echo "config.json above): the openssl image, the CA directory mounted read-write (openssl ca"
+echo "updates it), and the other config file:"
 echo
-echo "  docker run --rm --name estd -p 8443:8443 -p 127.0.0.1:8090:8090 \\"
+echo "  docker run --rm --name estd -p 8443:8443 -p 8080:8080 -p 127.0.0.1:8090:8090 \\"
 echo '    --user "$(id -u):$(id -g)" \'
 echo "    -v $OUT_DIR:/etc/estd:ro \\"
 echo "    -v $OUT_DIR/data:/var/lib/estd:rw \\"
-echo "    ghcr.io/ffbarrie/est:develop -config /etc/estd/config-openssl.json"
+echo "    -v $OPENSSL_CA_DIR:/var/lib/estd-ca:rw \\"
+echo "    ghcr.io/ffbarrie/est:develop-openssl -config /etc/estd/config-openssl.json"
 echo
 echo "To force failures, reset devices or move the clock (README), build the development image and run it in"
 echo "place of ghcr.io/ffbarrie/est:develop:"
 echo
 echo "  docker build --build-arg BUILD_TAGS=estddev -t estd:dev ."
+echo "  docker build --build-arg BUILD_TAGS=estddev --target openssl -t estd:dev-openssl ."
 echo
 echo "Then, from another terminal, either way:"
 echo
